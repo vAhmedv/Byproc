@@ -1,0 +1,31 @@
+# Rust build output
+/target
+**/*.rs.bk
+
+# WinDivert redistributables: NEVER commit. Fetch with scripts/fetch-windivert.ps1
+/vendor/windivert/*.dll
+/vendor/windivert/*.sys
+/vendor/windivert/*.pdb
+/vendor/windivert/*.lib
+
+# Local user config (may contain proxy credentials) — commit config.example.toml instead
+/byproc.toml
+**/byproc.toml
+/config.toml
+**/config.toml
+network_profiles.toml
+*.tmp
+*.tmp-*
+
+# Local agent / tool state
+.serena/
+.agents/
+.opencode/
+
+# Logs and OS/editor noise
+*.log
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

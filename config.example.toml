@@ -1,0 +1,42 @@
+# byproc example configuration — copy to %APPDATA%\Byproc\config.toml and edit.
+# See AGENTS.md before changing the schema.
+# NOTE: your live config.toml may hold proxy credentials; never commit it.
+
+version = 1
+
+# Discord (Electron apps keep installing into versioned subfolders such as
+# app-1.0.123 — the glob below survives those updates). The Squirrel
+# updater (Update.exe) is covered by the same rule via `any`.
+# Children inherit.
+[[rules]]
+id = "discord"
+name = "Discord"
+enabled = true
+include_children = true
+match_criteria = { type = "any", patterns = [{ type = "glob", pattern = '**\Discord\app-*\Discord.exe' }, { type = "glob", pattern = '**\Discord\Update.exe' }] }
+# Verified default DPI profile (Auto-Tune winner `tr-disorder-seqovl`, 254 ms):
+# lossless reverse-order TCP segmentation at payload offset 2 with seqovl=1,
+# no fake packets needed, QUIC Initials dropped so clients use TCP/TLS.
+# Live test 2026-12-20 (Superonline): curl discord.com HTTP 200 (356 ms),
+# gateway.discord.gg HTTP 404 (318 ms), Discord app + voice channel working.
+# Other Auto-Tune ladder alternatives:
+# mode = { type = "dpi_bypass", config = { split_sni = true, split_mode = { payload_offset = 2 }, reverse_order = true, fake_mode = { auto_ttl = { delta = 1, min_ttl = 3, max_ttl = 10 } }, quic_policy = "drop_initial" } }
+# mode = { type = "dpi_bypass", config = { split_sni = true, split_mode = { payload_offset = 2 }, fake_mode = { fixed_ttl = 3 }, fake_repeats = 4, quic_policy = "drop_initial" } }
+# mode = { type = "dpi_bypass", config = { split_sni = true, split_offset = 2, fake_ttl = 3, md5sig = true, quic_policy = "drop_initial" } }
+mode = { type = "dpi_bypass", config = { split_sni = true, split_mode = { payload_offset = 2 }, reverse_order = true, seqovl = 1, quic_policy = "drop_initial" } }
+
+# Folder-prefix rule routed via a local SOCKS5 proxy (Phase 3 backend).
+[[rules]]
+id = "tool"
+name = "Tool"
+enabled = false
+match_criteria = { type = "path_prefix", prefix = 'C:\Apps\Tool\' }
+mode = { type = "socks5", config = { host = "127.0.0.1", port = 1080 } }
+
+# WireGuard by existing .conf reference (Phase 3 backend). Keys never live here.
+[[rules]]
+id = "game-vpn"
+name = "Game VPN"
+enabled = false
+match_criteria = { type = "exact_name", exe_name = "Game.exe" }
+mode = { type = "wireguard", config = { config_path = 'C:\ProgramData\byproc\wg0.conf' } }

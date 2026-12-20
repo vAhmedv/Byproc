@@ -1,0 +1,96 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/engine", "crates/tray"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+ctrlc = "3"
+tray-icon = "0.28"
+windows-sys = "0.61"
+windows-service = "0.8"
+
+# Small, optimized release binaries. Note: panic stays "unwind" (default) so
+# RAII `Drop` guards run during panic unwinding (fail-safe handle release).
+[profile.release]
+lto = true
+opt-level = "z"
+strip = true
+codegen-units = 1
+
+# BeautifulRust drop-in lints (github.com/morganlinton/BeautifulRust, lints/lints.toml).
+# Everything is "warn"; CI/gate enforces with: cargo clippy --all-targets -- -D warnings
+# Silence a lint only via #[expect(..., reason = "...")] (see AGENTS.md).
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+# BeautifulRust marks these two [lib] (library-grade API surface). This
+# workspace is application-dominated (only byproc-core is a library), and
+# enabling them today yields ~400 field/variant doc warnings of pre-lint
+# debt. Scoped out per the BeautifulRust guidance ("applications can drop
+# them"); re-enable for byproc-core after the doc sweep (see AGENTS.md).
+missing_docs = "allow"
+unreachable_pub = "allow"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+# Groups first, at lower priority so the individual settings below win.
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# Panics: return errors, and give every intentional panic a reason.
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+missing_panics_doc = "allow" # [lib] in BeautifulRust; scoped out (see rust lints above)
+missing_errors_doc = "allow" # [lib] in BeautifulRust; scoped out (see rust lints above)
+missing_assert_message = "warn"
+
+# Suppressions must explain themselves and expire when no longer needed.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+# Unsafe must be justified.
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+
+# API shape.
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+
+# Evolution.
+exhaustive_enums = "allow" # [lib] in BeautifulRust; scoped out
+
+# Idioms.
+string_add = "warn"
+wildcard_imports = "warn"
+
+# Output and debugging leftovers.
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "allow" # [lib] in BeautifulRust; scoped out (binaries log via tracing)
+print_stderr = "allow" # [lib] in BeautifulRust; scoped out
+
+# Casts that silently lose information.
+as_conversions = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+
+# Pedantic lints that are mostly noise in practice.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"

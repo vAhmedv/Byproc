@@ -1,0 +1,2 @@
+# WinDivert binaries (WinDivert.dll / WinDivert64.sys) are fetched here by
+# scripts/fetch-windivert.ps1 and are intentionally git-ignored.

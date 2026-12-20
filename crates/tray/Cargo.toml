@@ -1,0 +1,20 @@
+[package]
+name = "byproc-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "byproc tray: unprivileged system-tray UI talking to the engine over a named pipe."
+
+[dependencies]
+byproc-core = { path = "../core" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tray-icon.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Pipes",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints]
+workspace = true
