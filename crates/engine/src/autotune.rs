@@ -27,7 +27,11 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 
 pub const PROBE_RULE_ID: &str = "__probe__";
 pub const PROBE_TARGET_HOST: &str = "discord.com";
-pub const PROBE_CONFIRM_HOSTS: [&str; 2] = ["gateway.discord.gg", "cdn.discordapp.com"];
+pub const PROBE_CONFIRM_HOSTS: [&str; 3] = [
+    "gateway.discord.gg",
+    "cdn.discordapp.com",
+    "updates.discord.com",
+];
 pub const PROBE_PORT: u16 = 443;
 
 /// Resolved hostname + IP pair used for multi-target and IPv6 confirmation.

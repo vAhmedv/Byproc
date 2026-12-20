@@ -242,7 +242,7 @@ fn default_max_ttl() -> u8 {
     reason = "serde default functions must return the field type (Option<usize>)"
 )]
 fn default_max_payload() -> Option<usize> {
-    Some(1200)
+    Some(4096)
 }
 
 /// DPI-bypass (TLS fragmentation / desync) tuning profile.
@@ -466,7 +466,7 @@ mode = { type = "wireguard", config = { config_path = 'C:\ProgramData\byproc\wg0
                 fake_repeats: 1,
                 reverse_order: true, // legacy `out_of_order` alias in TOML above
                 split_http_host: false,
-                max_payload: Some(1200),
+                max_payload: Some(4096),
                 quic_policy: QuicPolicy::Block,
                 udp_fake: UdpFakeConfig::default(),
             })
@@ -526,7 +526,7 @@ mode = { type = "dpi_bypass", config = {} }
                 fake_repeats: 1,
                 reverse_order: false,
                 split_http_host: false,
-                max_payload: Some(1200),
+                max_payload: Some(4096),
                 quic_policy: QuicPolicy::PassThrough,
                 udp_fake: UdpFakeConfig::default(),
             }

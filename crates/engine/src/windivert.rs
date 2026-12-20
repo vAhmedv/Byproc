@@ -16,6 +16,7 @@
 //! recv threads, threads are joined, handles are closed, and an idle
 //! `WinDivert` driver service is asked to stop (zero footprint).
 
+use crate::diag::DiagLog;
 use crate::dns::{DnsJob, DnsResolver};
 use crate::tracker::ProcessTracker;
 use byproc_core::dpi::{
@@ -728,9 +729,11 @@ pub struct WindivertCapture {
     network: Option<HandleGuard>,
     flow_thread: Option<std::thread::JoinHandle<()>>,
     network_thread: Option<std::thread::JoinHandle<()>>,
-    dns_thread: Option<std::thread::JoinHandle<()>>,
+    dns_threads: Vec<std::thread::JoinHandle<()>>,
     shared: Arc<SharedState>,
 }
+
+const DNS_WORKER_THREADS: usize = 4;
 
 /// Options for opening a live capture (dynamic filter branches + DNS).
 #[derive(Debug, Default)]
@@ -740,6 +743,7 @@ pub struct CaptureOpenOpts {
     pub dns_tx: Option<std::sync::mpsc::SyncSender<DnsJob>>,
     pub dns_rx: Option<std::sync::mpsc::Receiver<DnsJob>>,
     pub dns_resolver: Option<Arc<DnsResolver>>,
+    pub diag: Option<Arc<DiagLog>>,
 }
 
 impl std::fmt::Debug for WindivertCapture {
@@ -791,20 +795,34 @@ impl WindivertCapture {
                 })
                 .map_err(|e| format!("failed to spawn NETWORK thread: {e}"))?
         };
-        let dns_thread = match (opts.dns_rx, opts.dns_resolver) {
+        let dns_threads = match (opts.dns_rx, opts.dns_resolver) {
             (Some(rx), Some(resolver)) => {
-                let dll = Arc::clone(&dll);
-                let stop_flag = Arc::clone(&shared.stop);
-                Some(
-                    std::thread::Builder::new()
-                        .name("byproc-dns-worker".to_string())
+                let shared_rx = Arc::new(Mutex::new(rx));
+                let mut workers = Vec::with_capacity(DNS_WORKER_THREADS);
+                for idx in 0..DNS_WORKER_THREADS {
+                    let rx_clone = Arc::clone(&shared_rx);
+                    let res_clone = Arc::clone(&resolver);
+                    let dll = Arc::clone(&dll);
+                    let stop_flag = Arc::clone(&shared.stop);
+                    let diag_clone = opts.diag.clone();
+                    let worker = std::thread::Builder::new()
+                        .name(format!("byproc-dns-worker-{idx}"))
                         .spawn(move || {
-                            crate::dns::dns_worker_loop(rx, resolver, dll, network_raw, stop_flag);
+                            crate::dns::dns_worker_loop(
+                                rx_clone,
+                                res_clone,
+                                dll,
+                                network_raw,
+                                stop_flag,
+                                diag_clone,
+                            );
                         })
-                        .map_err(|e| format!("failed to spawn DNS worker thread: {e}"))?,
-                )
+                        .map_err(|e| format!("failed to spawn DNS worker thread {idx}: {e}"))?;
+                    workers.push(worker);
+                }
+                workers
             }
-            _ => None,
+            _ => Vec::new(),
         };
 
         info!("WinDivert capture acquired (FLOW + NETWORK layers)");
@@ -814,7 +832,7 @@ impl WindivertCapture {
             network: Some(network),
             flow_thread: Some(flow_thread),
             network_thread: Some(network_thread),
-            dns_thread,
+            dns_threads,
             shared,
         })
     }
@@ -861,7 +879,7 @@ impl WindivertCapture {
         if let Some(thread) = self.flow_thread.take() {
             let _ = thread.join();
         }
-        if let Some(thread) = self.dns_thread.take() {
+        for thread in self.dns_threads.drain(..) {
             let _ = thread.join();
         }
         // Handle guards close on drop (shutdown+close again is harmless:

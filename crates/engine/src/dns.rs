@@ -9,6 +9,7 @@
 //! `DoH`; stopping the engine removes the diversion instantly (handles
 //! closed, driver gone, system back to its previous behavior).
 
+use crate::diag::DiagLog;
 use crate::windivert::{send_packet, WinDivertDll, WindivertAddress};
 use byproc_core::dpi::{extract_flow_key, udp_payload};
 use byproc_core::DnsMode;
@@ -59,14 +60,45 @@ pub struct DnsJob {
 
 const DNS_PORT: u16 = 53;
 const CACHE_TTL: Duration = Duration::from_secs(120);
-const DOH_TIMEOUT_MS: i32 = 2500;
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+const DOH_TIMEOUT_MS: i32 = 1500;
 
 /// DNS record type constants used for per-type `DoH` queries and cache keys.
 pub const QTYPE_A: u16 = 1;
 pub const QTYPE_AAAA: u16 = 28;
+pub const QTYPE_HTTPS: u16 = 65;
 
 /// Ordered encrypted `DoH` fallback providers (RFC 8484 POST `/dns-query`).
 pub const DOH_PROVIDERS: [&str; 4] = ["1.1.1.1", "9.9.9.9", "8.8.8.8", "1.0.0.1"];
+
+/// True when `qtype` should be resolved over `DoH` when recovery is active.
+pub fn is_intercepted_qtype(qtype: u16) -> bool {
+    matches!(qtype, QTYPE_A | QTYPE_AAAA | QTYPE_HTTPS)
+}
+
+/// True when `bytes` is a syntactically valid DNS response (`QR = 1`).
+pub fn is_valid_dns_response(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && (bytes[2] & 0x80) != 0
+}
+
+/// Copy a DNS response wire message while restoring the client's query ID.
+pub fn rewrite_dns_id(wire: &[u8], query_id: u16) -> Option<Vec<u8>> {
+    if !is_valid_dns_response(wire) {
+        return None;
+    }
+    let mut out = wire.to_vec();
+    let [hi, lo] = query_id.to_be_bytes();
+    out[0] = hi;
+    out[1] = lo;
+    Some(out)
+}
+
+fn dns_rcode_and_ancount(wire: &[u8]) -> (u8, u16) {
+    if wire.len() < 12 {
+        return (0, 0);
+    }
+    (wire[3] & 0x0F, be_u16(wire, 6).unwrap_or(0))
+}
 
 fn be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
     let hi = *bytes.get(offset)?;
@@ -448,14 +480,13 @@ pub fn build_response_payload(query: &[u8], answers: &[IpAddr]) -> Option<Vec<u8
     Some(payload)
 }
 
-/// Build the full inbound IP/UDP response packet for a diverted query.
-pub fn build_response_packet(query_packet: &[u8], answers: &[IpAddr]) -> Option<Vec<u8>> {
+/// Build the full inbound IP/UDP response packet wrapping an arbitrary DNS
+/// response wire payload (including `NODATA`/`NXDOMAIN`/`HTTPS` replies).
+pub fn build_packet_with_payload(query_packet: &[u8], response_payload: &[u8]) -> Option<Vec<u8>> {
     let key = extract_flow_key(query_packet)?;
     if key.protocol != 17 {
         return None;
     }
-    let dns_payload = udp_payload(query_packet)?;
-    let response_payload = build_response_payload(dns_payload, answers)?;
     let version = *query_packet.first()? >> 4;
     let header_len = match version {
         4 => usize::from(query_packet[0] & 0x0F) * 4,
@@ -485,7 +516,7 @@ pub fn build_response_packet(query_packet: &[u8], answers: &[IpAddr]) -> Option<
     udp.extend(key.local_port.to_be_bytes());
     udp.extend(udp_len.to_be_bytes());
     udp.extend([0, 0]);
-    udp.extend(&response_payload);
+    udp.extend(response_payload);
     packet.extend(&udp);
     // Lengths + checksums.
     if version == 4 {
@@ -506,6 +537,13 @@ pub fn build_response_packet(query_packet: &[u8], answers: &[IpAddr]) -> Option<
     Some(packet)
 }
 
+/// Build the full inbound IP/UDP response packet for a diverted query.
+pub fn build_response_packet(query_packet: &[u8], answers: &[IpAddr]) -> Option<Vec<u8>> {
+    let dns_payload = udp_payload(query_packet)?;
+    let response_payload = build_response_payload(dns_payload, answers)?;
+    build_packet_with_payload(query_packet, &response_payload)
+}
+
 trait IpOctets {
     fn octets_v4(&self) -> [u8; 4];
 }
@@ -524,11 +562,15 @@ impl IpOctets for IpAddr {
 // ---------------------------------------------------------------------------
 
 type DohFn = Arc<dyn Fn(&str, u16) -> Vec<IpAddr> + Send + Sync>;
+type DohWireFn = Arc<dyn Fn(&str, u16) -> Option<(Vec<u8>, &'static str)> + Send + Sync>;
 type DnsCache = HashMap<(String, u16), (Vec<IpAddr>, Instant)>;
+type DnsWireCache = HashMap<(String, u16), (Vec<u8>, &'static str, Instant)>;
 
 pub struct DnsResolver {
     cache: Mutex<DnsCache>,
+    wire_cache: Mutex<DnsWireCache>,
     doh: DohFn,
+    doh_wire: Option<DohWireFn>,
 }
 
 impl std::fmt::Debug for DnsResolver {
@@ -547,14 +589,27 @@ impl DnsResolver {
     pub fn new() -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
+            wire_cache: Mutex::new(HashMap::new()),
             doh: Arc::new(|name, qtype| doh_resolve_qtype(name, qtype).ips),
+            doh_wire: Some(Arc::new(doh_exchange_wire)),
         }
     }
 
     pub fn with_doh(doh: DohFn) -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
+            wire_cache: Mutex::new(HashMap::new()),
             doh,
+            doh_wire: None,
+        }
+    }
+
+    pub fn with_doh_wire(doh_wire: DohWireFn) -> Self {
+        Self {
+            cache: Mutex::new(HashMap::new()),
+            wire_cache: Mutex::new(HashMap::new()),
+            doh: Arc::new(|_, _| Vec::new()),
+            doh_wire: Some(doh_wire),
         }
     }
 
@@ -586,6 +641,50 @@ impl DnsResolver {
         ips
     }
 
+    /// Resolve a DNS query (`A`, `AAAA`, or `HTTPS`) into a full DNS wire
+    /// response, caching valid `NODATA`/`NXDOMAIN` replies so missing `AAAA`
+    /// records are NEVER leaked to a poisoned ISP resolver.
+    pub fn resolve_wire(&self, name: &str, qtype: u16) -> Option<(Vec<u8>, &'static str)> {
+        if !is_intercepted_qtype(qtype) {
+            return None;
+        }
+        let key = (name.trim_end_matches('.').to_lowercase(), qtype);
+        {
+            let cache = match self.wire_cache.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if let Some((wire, provider, at)) = cache.get(&key) {
+                let (rcode, ancount) = dns_rcode_and_ancount(wire);
+                let ttl = if ancount == 0 || rcode != 0 {
+                    NEGATIVE_CACHE_TTL
+                } else {
+                    CACHE_TTL
+                };
+                if at.elapsed() < ttl {
+                    return Some((wire.clone(), *provider));
+                }
+            }
+        }
+        let result = if let Some(doh_wire) = &self.doh_wire {
+            doh_wire(&key.0, qtype)
+        } else {
+            let ips = filter_answers_for_qtype(&(self.doh)(&key.0, qtype), qtype);
+            let dummy_q = build_query(0, &key.0, qtype);
+            build_response_payload(&dummy_q, &ips).map(|wire| (wire, "test"))
+        };
+        if let Some((ref wire, provider)) = result {
+            if is_valid_dns_response(wire) {
+                let mut cache = match self.wire_cache.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                cache.insert(key, (wire.clone(), provider, Instant::now()));
+            }
+        }
+        result
+    }
+
     /// Resolve IPv4 (`A`) addresses for `name`.
     pub fn resolve(&self, name: &str) -> Vec<IpAddr> {
         self.resolve_qtype(name, QTYPE_A)
@@ -598,6 +697,24 @@ fn next_query_id() -> u16 {
     QUERY_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Exchange a DNS query over `DoH` and return the first syntactically valid
+/// DNS response wire message (including `NOERROR NODATA` and `NXDOMAIN`).
+/// Only retries the next provider on transport/format failure.
+pub fn doh_exchange_wire(name: &str, qtype: u16) -> Option<(Vec<u8>, &'static str)> {
+    if !is_intercepted_qtype(qtype) {
+        return None;
+    }
+    for server in DOH_PROVIDERS {
+        let wire = build_query(next_query_id(), name, qtype);
+        if let Some(response) = doh_post(server, &wire) {
+            if is_valid_dns_response(&response) {
+                return Some((response, server));
+            }
+        }
+    }
+    None
+}
+
 /// Resolve a single `qtype` via encrypted `DoH` fallback list using `WinHTTP`.
 pub fn doh_resolve_qtype(name: &str, qtype: u16) -> DohResult {
     let started = Instant::now();
@@ -608,24 +725,51 @@ pub fn doh_resolve_qtype(name: &str, qtype: u16) -> DohResult {
             elapsed_ms: 0,
         };
     }
-    for server in DOH_PROVIDERS {
-        let wire = build_query(next_query_id(), name, qtype);
-        if let Some(response) = doh_post(server, &wire) {
-            let answers = filter_answers_for_qtype(&parse_answers(&response), qtype);
-            if !answers.is_empty() {
-                return DohResult {
-                    ips: answers,
-                    provider: Some(server),
-                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                };
-            }
-        }
+    if let Some((response, server)) = doh_exchange_wire(name, qtype) {
+        let answers = filter_answers_for_qtype(&parse_answers(&response), qtype);
+        return DohResult {
+            ips: answers,
+            provider: Some(server),
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        };
     }
     DohResult {
         ips: Vec::new(),
         provider: None,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     }
+}
+
+/// Flush the volatile Windows in-memory DNS client cache without altering
+/// Registry, adapter DNS, `hosts`, or routes. Called only when `AutoDoh` or
+/// `ForceDoh` activates so stale poisoned entries cached prior to startup
+/// (such as TTNET's `195.175.254.2` / `2a01:358:4014:a00::3`) are discarded.
+pub fn flush_system_dns_cache() -> bool {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    type FnFlush = unsafe extern "system" fn() -> i32;
+    let dll_name = wide_nul("dnsapi.dll");
+    // SAFETY: NUL-terminated system DLL name.
+    let module = unsafe { LoadLibraryW(dll_name.as_ptr()) };
+    if module.is_null() {
+        return false;
+    }
+    // SAFETY: valid module handle; symbol name is NUL-terminated ASCII.
+    let proc = unsafe { GetProcAddress(module, c"DnsFlushResolverCache".as_ptr().cast()) };
+    let ok = match proc {
+        Some(f) => {
+            // SAFETY: DnsFlushResolverCache takes no args and returns BOOL (i32).
+            let flush: FnFlush = unsafe { std::mem::transmute(f) };
+            // SAFETY: valid function pointer in loaded dnsapi.dll.
+            unsafe { flush() != 0 }
+        }
+        None => false,
+    };
+    // SAFETY: module was loaded by LoadLibraryW above.
+    unsafe {
+        FreeLibrary(module);
+    }
+    ok
 }
 
 /// Resolve IPv4 (`A`) records via encrypted `DoH` (`1.1.1.1` -> `9.9.9.9` -> `8.8.8.8` -> `1.0.0.1`).
@@ -755,65 +899,91 @@ fn doh_post(server_ip: &str, wire: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Worker loop: answer diverted DNS jobs from the resolver cache/DoH and
-/// inject crafted inbound responses. Fail-open: unresolvable queries get
-/// their original packet reinjected through the normal path by simply not
-/// answering (the NETWORK thread already consumed it, so we reinject the
-/// original query unchanged when resolution yields nothing).
+/// Worker loop shared across a small fixed thread pool: answer diverted DNS
+/// jobs (`A`, `AAAA`, `HTTPS`) from the resolver cache/`DoH` and inject the
+/// exact DNS wire response (including `NOERROR NODATA` / `NXDOMAIN` so missing
+/// `AAAA` records never leak to a poisoned ISP resolver). Fail-open only when
+/// every `DoH` provider fails at the transport layer.
 #[expect(
     clippy::needless_pass_by_value,
-    reason = "channel, resolver, dll handle and stop flag are owned by the worker thread"
+    reason = "shared receiver, resolver, dll handle, stop flag and diag log are owned by the worker"
 )]
 pub fn dns_worker_loop(
-    rx: std::sync::mpsc::Receiver<DnsJob>,
+    rx: Arc<Mutex<std::sync::mpsc::Receiver<DnsJob>>>,
     resolver: Arc<DnsResolver>,
     dll: Arc<WinDivertDll>,
     handle_addr: usize,
     stop: Arc<AtomicBool>,
+    diag: Option<Arc<DiagLog>>,
 ) {
+    static LOGGED_OK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static LOGGED_FAIL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let handle = std::ptr::with_exposed_provenance_mut::<c_void>(handle_addr);
     while !stop.load(Ordering::Relaxed) {
-        let job = match rx.recv_timeout(Duration::from_millis(200)) {
+        let recv_result = {
+            let guard = match rx.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.recv_timeout(Duration::from_millis(200))
+        };
+        let job = match recv_result {
             Ok(job) => job,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let Some(payload) = udp_payload(&job.packet) else {
-            continue;
-        };
-        let Some((_id, name, qtype)) = parse_question(payload) else {
             let _ = send_packet(&dll, handle, &job.packet, &job.addr);
             continue;
         };
-        if qtype != QTYPE_A && qtype != QTYPE_AAAA {
-            // Only intercept A/AAAA; fail open for TXT/HTTPS/SRV/etc.
+        let Some((query_id, name, qtype)) = parse_question(payload) else {
+            let _ = send_packet(&dll, handle, &job.packet, &job.addr);
+            continue;
+        };
+        if !is_intercepted_qtype(qtype) {
+            // Only intercept A/AAAA/HTTPS; fail open for TXT/SRV/PTR/etc.
             let _ = send_packet(&dll, handle, &job.packet, &job.addr);
             continue;
         }
-        let answers = resolver.resolve_qtype(&name, qtype);
-        if answers.is_empty() {
-            // Fail open: return the original query to the normal path.
+        let Some((wire, provider)) = resolver.resolve_wire(&name, qtype) else {
+            // Transport failure on every DoH provider: fail open.
+            if LOGGED_FAIL.fetch_add(1, Ordering::Relaxed) < 5 {
+                let msg = format!("DoH transport failed: {name} qtype={qtype} -> fail-open");
+                warn!("{msg}");
+                if let Some(d) = &diag {
+                    d.warn(msg);
+                }
+            }
             let _ = send_packet(&dll, handle, &job.packet, &job.addr);
             continue;
-        }
-        let Some(response_packet) = build_response_packet(&job.packet, &answers) else {
+        };
+        let Some(resp_payload) = rewrite_dns_id(&wire, query_id) else {
+            let _ = send_packet(&dll, handle, &job.packet, &job.addr);
+            continue;
+        };
+        let Some(response_packet) = build_packet_with_payload(&job.packet, &resp_payload) else {
             let _ = send_packet(&dll, handle, &job.packet, &job.addr);
             continue;
         };
         let mut response_addr = job.addr;
         response_addr.for_inject_response();
         if send_packet(&dll, handle, &response_packet, &response_addr) {
-            static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            if LOGGED.fetch_add(1, Ordering::Relaxed) < 5 {
-                info!(
-                    name = %name,
-                    qtype,
-                    answers = answers.len(),
-                    "DoH DNS response injected"
+            let (rcode, ancount) = dns_rcode_and_ancount(&resp_payload);
+            if LOGGED_OK.fetch_add(1, Ordering::Relaxed) < 8 {
+                let msg = format!(
+                    "DoH reply: {name} qtype={qtype} rcode={rcode} an={ancount} provider={provider}"
                 );
+                info!("{msg}");
+                if let Some(d) = &diag {
+                    d.info(msg);
+                }
             }
         } else {
-            warn!(name = %name, "failed to inject DNS response");
+            let msg = format!("failed to inject DNS response: {name} qtype={qtype}");
+            warn!("{msg}");
+            if let Some(d) = &diag {
+                d.warn(msg);
+            }
         }
     }
 }
@@ -975,6 +1145,41 @@ mod tests {
     #[test]
     fn doh_providers_include_quad9_and_cloudflare_secondary() {
         assert_eq!(DOH_PROVIDERS, ["1.1.1.1", "9.9.9.9", "8.8.8.8", "1.0.0.1"]);
+    }
+
+    #[test]
+    fn resolve_wire_caches_nodata_aaaa_and_rewrites_id() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let resolver = DnsResolver::with_doh_wire(Arc::new(move |name: &str, qtype: u16| {
+            counter.fetch_add(1, AtomicOrdering::Relaxed);
+            // Simulate Cloudflare returning NOERROR with ANCOUNT=0 for discord.com AAAA.
+            let q = build_query(0x9999, name, qtype);
+            build_response_payload(&q, &[]).map(|wire| (wire, "1.1.1.1"))
+        }));
+
+        assert!(is_intercepted_qtype(QTYPE_A));
+        assert!(is_intercepted_qtype(QTYPE_AAAA));
+        assert!(is_intercepted_qtype(QTYPE_HTTPS));
+        assert!(!is_intercepted_qtype(16)); // TXT
+
+        let (wire1, prov1) = resolver
+            .resolve_wire("updates.discord.com", QTYPE_AAAA)
+            .expect("NODATA must be returned, never leaked to poisoned ISP DNS");
+        assert_eq!(prov1, "1.1.1.1");
+        assert_eq!(dns_rcode_and_ancount(&wire1), (0, 0));
+
+        // Second lookup must hit cache (single DoH call).
+        let (wire2, _) = resolver
+            .resolve_wire("updates.discord.com", QTYPE_AAAA)
+            .expect("cached NODATA");
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 1);
+
+        let rewritten = rewrite_dns_id(&wire2, 0xABCD).expect("rewrite succeeds");
+        assert_eq!(be_u16(&rewritten, 0), Some(0xABCD));
+        assert_eq!(dns_rcode_and_ancount(&rewritten), (0, 0));
+        // Non-response packet rejected.
+        assert!(rewrite_dns_id(&build_query(0x1111, "discord.com", QTYPE_A), 0x2222).is_none());
     }
 
     #[test]

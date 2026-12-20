@@ -446,18 +446,21 @@ fn process_tcp(
     let Some(payload) = packet.get(payload_start..ip.total_len) else {
         return PacketAction::Passthrough;
     };
+    let is_tls_client_hello = payload.len() >= 6
+        && payload[0] == TLS_RECORD_HANDSHAKE
+        && payload[5] == TLS_HANDSHAKE_CLIENT_HELLO;
+    // Always split TLS ClientHello regardless of max_payload: modern Chromium /
+    // Electron apps (Discord) send 1400-1800 B post-quantum ClientHellos
+    // (X25519MLKEM768) that exceed legacy max_payload = 1200 configs.
+    if is_tls_client_hello && profile.split_sni {
+        let boundaries = resolve_tls_boundaries(payload, profile, payload_start);
+        return build_action(packet, ip, &tcp, &boundaries, profile, server_distance);
+    }
+
     if let Some(max_payload) = profile.max_payload {
         if payload.len() > max_payload {
             return PacketAction::Passthrough;
         }
-    }
-
-    let is_tls_client_hello = payload.len() >= 6
-        && payload[0] == TLS_RECORD_HANDSHAKE
-        && payload[5] == TLS_HANDSHAKE_CLIENT_HELLO;
-    if is_tls_client_hello && profile.split_sni {
-        let boundaries = resolve_tls_boundaries(payload, profile, payload_start);
-        return build_action(packet, ip, &tcp, &boundaries, profile, server_distance);
     }
 
     if profile.split_http_host && tcp.dst_port == 80 {
@@ -1659,9 +1662,15 @@ mod tests {
     }
 
     #[test]
-    fn max_payload_gates_transforms() {
-        let packet = tcp_packet_with_payload(&client_hello_payload("discord.com"), false);
+    fn max_payload_gates_non_client_hello_transforms() {
+        let request = b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: test\r\n\r\n".to_vec();
+        let mut packet = tcp_packet_with_payload(&request, false);
+        let ip = parse_ip(&packet).expect("parses");
+        packet[ip.header_len + 2..ip.header_len + 4].copy_from_slice(&80u16.to_be_bytes());
+        fix_checksums(&mut packet, &ip);
         let mut profile = test_profile();
+        profile.split_http_host = true;
+        profile.split_sni = false;
         profile.max_payload = Some(10);
         assert_eq!(process_packet(&packet, &profile), PacketAction::Passthrough);
         profile.max_payload = None;
@@ -1669,6 +1678,24 @@ mod tests {
             process_packet(&packet, &profile),
             PacketAction::Send(_)
         ));
+    }
+
+    #[test]
+    fn large_pq_client_hello_is_still_split_with_max_payload_1200() {
+        // Simulate a 1460 B Chromium/Electron post-quantum ClientHello.
+        let pq_hello = build_client_hello_payload_padded("discord.com", Some(1460));
+        let packet = tcp_packet_with_payload(&pq_hello, false);
+        let mut profile = test_profile();
+        profile.max_payload = Some(1200);
+        profile.split_mode = Some(SplitMode::PayloadOffset(2));
+        profile.reverse_order = true;
+        profile.seqovl = Some(1);
+        let PacketAction::Send(out) = process_packet(&packet, &profile) else {
+            panic!("large ClientHello must not be skipped by legacy max_payload = 1200");
+        };
+        assert_eq!(out.len(), 2);
+        assert!(transport_checksum_valid(&out[0].bytes));
+        assert!(transport_checksum_valid(&out[1].bytes));
     }
 
     #[test]

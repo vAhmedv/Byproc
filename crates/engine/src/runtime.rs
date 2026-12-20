@@ -452,7 +452,7 @@ impl EngineState {
     )]
     fn make_open_opts(&self, udp_fake_active: bool, dns_active: bool) -> CaptureOpenOpts {
         let (dns_tx, dns_rx) = if dns_active {
-            let (tx, rx) = std::sync::mpsc::sync_channel(64);
+            let (tx, rx) = std::sync::mpsc::sync_channel(256);
             (Some(tx), Some(rx))
         } else {
             (None, None)
@@ -467,6 +467,7 @@ impl EngineState {
             } else {
                 None
             },
+            diag: Some(Arc::clone(&self.diag)),
         }
     }
 
@@ -802,6 +803,14 @@ impl EngineState {
             Ok(mut guard) => *guard = status,
             Err(poisoned) => *poisoned.into_inner() = status,
         }
+        self.reconcile_capture();
+        if status.needs_recovery() {
+            let flushed = dns::flush_system_dns_cache();
+            self.diag.info(format!(
+                "DNS cache flush on {}: ok={flushed}",
+                status.as_str()
+            ));
+        }
         let fingerprint = crate::autotune::network_fingerprint();
         if let Some(cached) = self.network_cache.load(&fingerprint) {
             self.apply_profile(&cached.name, &cached.profile);
@@ -1106,6 +1115,13 @@ pub fn run_engine(
     ));
     state.log_diag(dns_log_line);
     state.reconcile_capture();
+    if !opts.dry_run && dns_status.needs_recovery() {
+        let flushed = dns::flush_system_dns_cache();
+        state.log_diag(format!(
+            "DNS cache flush on {}: ok={flushed}",
+            dns_status.as_str()
+        ));
+    }
 
     let server = PipeServer::start(Arc::clone(&state), &opts.pipe_name)?;
     info!(
