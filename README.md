@@ -1,36 +1,84 @@
 # Byproc
 
-Windows 10/11 (x64) için hafif, açık kaynak, süreç-bazlı (process-aware) split-tunnel ve DPI-bypass aracı.
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white)](#gereksinimler)
+[![Rust](https://img.shields.io/badge/rust-pure%20std%20%2B%20Win32-dea584?logo=rust&logoColor=white)](#mimari)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Tests](https://img.shields.io/badge/tests-111%20passing-brightgreen)](#derleme-ve-test)
+
+**Windows 10/11 (x64)** için sıfır şişkinlikli, açık kaynak, **süreç-bazlı (process-aware)** split-tunnel ve DPI-bypass aracı.
 
 Byproc yalnızca seçtiğiniz `.exe` uygulamalarının (ve isteğe bağlı olarak alt süreçlerinin) trafiğine dokunur. Listede olmayan uygulamalar — özellikle çevrimiçi oyunlar ve yerel servisler — kullanıcı alanına hiç alınmadan çekirdekte doğrudan yoluna devam eder.
 
+> **Kısaca:** Tek dosyalık **`Byproc.exe`**'yi açın → **Hizmet Olarak Kur** deyin → Auto-Tune ISS'nize uygun profili saniyeler içinde bulsun → isterseniz indirdiğiniz `Byproc.exe`'yi silin. `ByprocService` arka planda tamamen sessiz çalışır.
+
+---
+
 ## Temel İlkeler
 
-- **Listede olmayana sıfır dokunuş:** Kural dışı uygulamaların paketleri divert edilmez, geciktirilmez, incelenmez.
-- **Sistem ağ ayarlarına dokunmaz:** Windows Registry proxy, adaptör DNS'i, `hosts` dosyası ve kalıcı route tablosu asla değiştirilmez.
-- **Çökme güvenliği (fail-safe):** Tüm WinDivert / OS kaynakları RAII (`Drop`) ile yönetilir; panic, kill veya servis durdurma sonrasında internet bozuk kalmaz.
-- **Anti-cheat dostu sıfır ayak izi:** Motor kapalıyken, duraklatıldığında veya aktif kural yokken tüm WinDivert handle'ları kapatılır ve boşta kalan sürücü durdurulur (`sc.exe query WinDivert == 1060`).
-- **Yetki ayrımı:** Ayrıcalıklı sessiz arka plan hizmeti (`byproc-engine.exe` / `ByprocService`) ile yetkisiz yönetim penceresi (`Byproc.exe`) SDDL korumalı Named Pipe (`\\.\pipe\byproc-ipc`) üzerinden JSON-lines ile haberleşir.
-- **Sıfır şişkinlik:** Saf Rust (`std::thread` + minimal `windows-sys`). Electron/WebView yok; pencere boşta bloklayan `GetMessageW` ile **%0 CPU** tüketir, sistem tepsisi ikonu varsayılan olarak **kapalıdır**.
+| İlke | Açıklama |
+|---|---|
+| **Oyunlara sıfır dokunuş** | Kural dışı uygulamaların paketleri divert edilmez, geciktirilmez ve incelenmez. |
+| **Sistem ayarları temiz kalır** | Registry proxy, ağ adaptörü DNS'i, `hosts` dosyası ve kalıcı route tablosu **asla** değiştirilmez. |
+| **Çökme güvenliği (fail-safe)** | Tüm WinDivert / OS handle'ları RAII (`Drop`) ile yönetilir; panic, kill veya durdurma sonrası internet bozuk kalmaz. |
+| **Anti-cheat dostu** | Motor kapalıyken, duraklatıldığında veya aktif kural yokken WinDivert handle'ları kapanır ve sürücü durdurulur (`sc.exe query WinDivert == 1060`). |
+| **Yetki ayrımı** | Ayrıcalıklı sessiz hizmet (`ByprocService`) ile yetkisiz yönetim penceresi (`Byproc.exe`) SDDL korumalı Named Pipe (`\\.\pipe\byproc-ipc`) üzerinden haberleşir. |
+| **Sıfır şişkinlik** | Saf Rust (`std::thread` + minimal `windows-sys`). Electron/WebView yok; pencere boşta `GetMessageW` ile **%0 CPU** tüketir, sistem tepsisi ikonu varsayılan olarak kapalıdır. |
+
+---
 
 ## Mimari
 
+```mermaid
+flowchart LR
+    Game["Oyun / Listede Olmayan Uygulama"] -->|"Doğrudan çekirdek yolu<br/>(0 dokunuş, 0 ms)"| Net["İnternet"]
+    App["Seçili Uygulama<br/>(örn. Discord.exe + alt süreçler)"] -->|"FLOW + dar NETWORK filtresi"| Engine["byproc-engine.exe<br/>(ByprocService • Admin/SYSTEM)"]
+    Engine -->|"DPI-bypass & opsiyonel DoH"| Net
+    UI["Byproc.exe<br/>(Native Win32 • Standart Kullanıcı)"] <-->|"SDDL Named Pipe<br/>JSON-lines IPC v1.4"| Engine
+```
+
 | Crate | Sorumluluk | Yetki |
 |---|---|---|
-| `crates/core` (`byproc-core`) | TOML config şeması, saf `RuleMatcher`, JSON-lines IPC v1.3, saf Rust DPI & DNS wire-format modülleri | Yok (OS/async bağımlılığı yok) |
-| `crates/engine` (`byproc-engine`) | SCM servisi / `--console`, `WindowsProcessTracker`, dinamik `WinDivert 2.2.2-A` (`FLOW` + dar `NETWORK`), Auto-Tune, şeffaf WinHTTP DoH kurtarma | Admin / LocalSystem |
-| `crates/tray` (`Byproc.exe`) | Hafif native Win32 yönetim penceresi (tek tık Kur/Kaldır, kural ekle-çıkar, Auto-Tune) ve isteğe bağlı sistem tepsisi | Standart kullanıcı |
+| `crates/core` (`byproc-core`) | TOML config şeması, saf `RuleMatcher`, JSON-lines IPC v1.4, saf Rust DPI ve DNS wire-format modülleri | Yok (OS/async bağımlılığı yok) |
+| `crates/engine` (`byproc-engine`) | SCM hizmeti / `--console`, `WindowsProcessTracker`, dinamik `WinDivert 2.2.2-A`, 19 adaylı çoklu hedef Auto-Tune, şeffaf WinHTTP DoH kurtarma, `DiagLog` | Admin / LocalSystem |
+| `crates/tray` (`Byproc.exe`) | Tek dosyalık native Win32 yönetim penceresi (Kur/Kaldır, kural yönetimi, canlı Auto-Tune ilerleme çubuğu ve günlük kopyalama, isteğe bağlı tray ikonu) | Standart kullanıcı |
 
-Ayrıntılı mimari notlar için [ARCHITECTURE.md](ARCHITECTURE.md), geliştirme ve güvenlik kuralları için [AGENTS.md](AGENTS.md) dosyasına bakın.
+Ayrıntılı mimari notlar: [ARCHITECTURE.md](ARCHITECTURE.md) · Geliştirme kuralları: [AGENTS.md](AGENTS.md)
 
-## Mevcut Özellikler (v0.1.0)
+---
 
-- **Süreç-bazlı eşleştirme:** `exact_name`, `path_prefix`, `glob` (`app-*\Discord.exe` gibi güncellenen klasörlere dayanıklı), `any` (örn. `Discord.exe` + `Update.exe`) ve isteğe bağlı alt süreç kalıtımı (`include_children`).
-- **Otomatik ISS profilleme (Auto-Tune):** 14 adaylı merdiven, `__probe__` izole akış kaydı, `NotifyIpInterfaceChange` tabanlı ağ önbelleği (`network_profiles.toml`).
-- **DPI motoru (`crates/core/src/dpi.rs`):** `PayloadOffset` / `SniOffset` / `MultiSplit`, `reverse_order`, kayıpsız `seqovl`, zararsız (`www.example.com`) TLS 1.2 sahte `ClientHello`, `AutoTtl` (inbound `SYN-ACK` TTL gözlemli, `[1-4-10]`), `FixedTtl`, `WrongSeq`, `WrongChecksum` (NIC offload bayrak korumalı), `md5sig` (TCP Option 19), HTTP `Host:` bölme, QUIC `DropInitial`, süreç-bazlı ses/STUN `udp_fake`.
-- **Şeffaf DNS kurtarma:** `Auto` / `Off` / `ForceDoh` modları — yalnızca DNS zehirlenmesi tespit edilirse motor içi WinHTTP DoH devreye girer; sistem DNS'i değiştirilmez.
+## Özellikler
 
-## Hızlı Başlangıç
+- **Akıllı süreç eşleştirme:** `exact_name`, `path_prefix`, `glob` (`app-*\Discord.exe` gibi güncellenen klasörlere dayanıklı), `any` (`Discord.exe` + `Update.exe`) ve isteğe bağlı alt süreç kalıtımı (`include_children`).
+- **Otomatik ISS profilleme (Auto-Tune):**
+  - **19 adaylı** merdiven (`tr-disorder-seqovl` 1. sırada; `multisplit`, `fakeddisorder`, `padded-fake-517`, `badts`, `md5sig`, `auto-ttl`, `badseq`, `wrong-chksum` vb.).
+  - **Çoklu hedef doğrulaması:** Kazanan profil yalnızca `discord.com` (2/2 `ServerHello`) ile yetinmez; `gateway.discord.gg` ve `cdn.discordapp.com` üzerinde de doğrulanır.
+  - **IPv6 farkındalığı:** Sistemde `AAAA` adresi mevcutsa kazanan profil IPv6 üzerinde de test edilip günlüğe yazılır (IPv6 yoksa sıfır ek gecikme).
+  - **Ağ değişimi önbelleği:** `NotifyIpInterfaceChange` ile ağ değiştiğinde profil `network_profiles.toml`'dan anında yüklenir veya yeniden taranır.
+- **DPI motoru (`crates/core/src/dpi.rs`):**
+  - `PayloadOffset` / `SniOffset` / `MultiSplit`, `reverse_order`, kayıpsız `seqovl`
+  - Zararsız (`www.example.com`) TLS 1.2 sahte `ClientHello` ve `fake_padding` (RFC 7685 `0x0015`, örn. ~517 B)
+  - `AutoTtl` (inbound `SYN-ACK` TTL gözlemli, `[1-4-10]`), `FixedTtl`, `WrongSeq`, `WrongChecksum` (NIC offload bayrak korumalı)
+  - `md5sig` (TCP Option 19), `badts` (TCP Timestamp Option 8 kaydırma), `fake_in_middle` (`fakeddisorder`)
+  - HTTP `Host:` bölme, QUIC `DropInitial`, süreç-bazlı ses/STUN `udp_fake`
+- **Şeffaf DNS kurtarma (`AutoDoh`):**
+  - `Auto` / `Off` / `ForceDoh` modları — sistem DNS ayarlarına dokunmadan yalnızca zehirlenme tespit edilirse motor içi WinHTTP DoH devreye girer.
+  - Sağlayıcı yedek sırası: `1.1.1.1` → `9.9.9.9` → `8.8.8.8` → `1.0.0.1` (`Accept: application/dns-message`).
+  - `A` ve `AAAA` sorguları ayrı önbelleklenir ve yalnızca sorulan kayıt türü döndürülür.
+  - Yerel/loopback DNS (`127.0.0.1:53`, `::1:53`, örn. `dnscrypt-proxy` / AdGuard) asla gasp edilmez.
+- **Kolay teşhis ve destek günlüğü:** Pencere içinde canlı Auto-Tune ilerleme çubuğu, salt okunur tanılama günlüğü (`engine.log`, 256 KB sınırı), **Günlüğü Kopyala** ve **Log Klasörünü Aç** düğmeleri.
+
+---
+
+## Kurulum (Son Kullanıcı)
+
+1. Tek dosyalık **`Byproc.exe`** (~3.46 MiB) dosyasını çalıştırın.
+2. **Hizmet Olarak Kur** düğmesine tıklayın (tek UAC onayı; PowerShell betiği gerekmez).
+3. `Byproc` çalışma dosyalarını `%ProgramFiles%\Byproc\` altına, varsayılan Discord kuralını `%ProgramData%\Byproc\config.toml` dosyasına yerleştirir, `ByprocService`'i başlatır ve Auto-Tune ile ağınıza uygun profili otomatik bulur.
+4. İşlem tamamlandıktan sonra **indirdiğiniz `Byproc.exe` dosyasını silebilirsiniz**. Ayarları tekrar açmak için `%ProgramFiles%\Byproc\Byproc.exe` dosyasını çalıştırabilirsiniz.
+
+---
+
+## Kaynaktan Derleme ve Geliştirme
 
 ### Gereksinimler
 
@@ -40,13 +88,11 @@ Ayrıntılı mimari notlar için [ARCHITECTURE.md](ARCHITECTURE.md), geliştirme
 
 ### 1. WinDivert 2.2.2-A İndirme (SHA256 Doğrulamalı)
 
-WinDivert ikili dosyaları git'e eklenmez; yalnızca aşağıdaki betikle indirilir:
+WinDivert ikili dosyaları git'e eklenmez; yalnızca SHA256 pinli betikle indirilir:
 
 ```powershell
 .\scripts\fetch-windivert.ps1
 ```
-
-`WinDivert.dll` ve `WinDivert64.sys` dosyaları `vendor\windivert\` altına doğrulanarak yerleştirilir.
 
 ### 2. Derleme ve Test
 
@@ -54,26 +100,17 @@ WinDivert ikili dosyaları git'e eklenmez; yalnızca aşağıdaki betikle indiri
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release --workspace
 ```
 
-### 3. Yapılandırma
-
-[config.example.toml](config.example.toml) dosyasını `%APPDATA%\Byproc\config.toml` (veya servis için `%ProgramData%\Byproc\config.toml`) konumuna kopyalayıp düzenleyin. `--config` bayrağı ile özel bir dosya yolu da verilebilir.
-
-### 4. Çalıştırma (Önerilen — Tek Dosya, Sessiz Windows Hizmeti)
-
-Tek dosyalı taşınabilir **`dist\Byproc.exe`** (~3.43 MiB) oluşturmak için (ikili dosyalar git'e eklenmez):
+### 3. Tek Dosyalık Paket Oluşturma
 
 ```powershell
 .\scripts\build-standalone.ps1
 ```
 
-1. Tek başına **`Byproc.exe`** dosyasını herhangi bir yere koyup açın ve **"Hizmet Olarak Kur"** düğmesine tıklayın (tek UAC onayı; PowerShell gerekmez).
-2. `Byproc` gerekli dosyaları `%ProgramFiles%\Byproc\` altına, varsayılan Discord kuralını `%ProgramData%\Byproc\config.toml` içine kopyalar, `ByprocService`'i başlatır ve Auto-Tune ile en iyi profili otomatik bulur (canlı ilerleme çubuğu + günlük).
-3. Kurulum ve Auto-Tune bittikten sonra **indirdiğiniz `Byproc.exe` dosyasını güvenle silebilirsiniz**; `ByprocService` bilgisayar her açıldığında tamamen sessizce çalışır. Ayarları tekrar açmak isterseniz `%ProgramFiles%\Byproc\Byproc.exe` dosyasını açabilirsiniz.
+Çıktı: `dist\Byproc.exe` (~3.46 MiB, `byproc-engine.exe` + `WinDivert.dll` + `WinDivert64.sys` gömülü tek dosya; `dist/` `.gitignore` altındadır).
 
-İleri düzey / geliştirici komutları:
+### 4. Geliştirici CLI Komutları
 
 ```powershell
 # Yalnızca config doğrulama (WinDivert yüklenmez)
@@ -85,23 +122,36 @@ Tek dosyalı taşınabilir **`dist\Byproc.exe`** (~3.43 MiB) oluşturmak için (
 # Tanılama: DLL yükleme ve katman açılış kodları
 .\target\release\byproc-engine.exe --diag-capture --windivert-dir vendor\windivert
 
-# Windows Service kurulum / başlatma / durdurma / kaldırma (Yönetici kabuğunda)
+# Windows Service yönetimi (Yönetici kabuğunda)
 .\target\release\byproc-engine.exe --install-service
 .\target\release\byproc-engine.exe --start-service
 .\target\release\byproc-engine.exe --stop-service
 .\target\release\byproc-engine.exe --uninstall-service
 ```
 
-> **Not:** `WinDivert.dll` dosyası `WinDivert64.sys` dosyasını kendi bulunduğu klasörde arar. Dağıtımda ikisi `byproc-engine.exe` ile aynı klasörde (veya `--windivert-dir` ile gösterilen klasörde) bulunmalıdır. Sistemde farklı imzalı bir `WinDivert` sürücüsü (örn. başka bir DPI aracı) yüklüyse çakışmayı önlemek için önce eski aracı durdurup sürücüsünü boşaltın.
+Yapılandırma örneği için [config.example.toml](config.example.toml) dosyasına bakın (`%APPDATA%\Byproc\config.toml` veya servis için `%ProgramData%\Byproc\config.toml`).
+
+---
+
+## Sorun Giderme
+
+- **Başka bir DPI aracıyla `WinDivert` çakışması (`os error 5`):** Sistemde farklı imzalı bir `WinDivert64.sys` (örn. SplitWire/GoodbyeDPI) yüklü ise önce eski aracı kapatıp sürücüyü durdurun (`sc.exe stop WinDivert && sc.exe delete WinDivert`).
+- **`WinDivert.dll` / `WinDivert64.sys` yerleşimi:** `WinDivert.dll`, `.sys` dosyasını kendi klasöründe arar; dağıtımda ikisi `byproc-engine.exe` ile aynı klasörde (veya `--windivert-dir` ile verilen klasörde) bulunmalıdır.
+- **ISS'nizde çalışmadıysa:** `Byproc.exe` içindeki **Günlüğü Kopyala** düğmesine basıp [ISS Günlük Raporu](.github/ISSUE_TEMPLATE/isp-report.md) şablonuyla issue açabilirsiniz.
+
+---
 
 ## Yol Haritası
 
-- **v0.1.0:** DPI-bypass çekirdeği, Auto-Tune, şeffaf DoH kurtarma, Named Pipe IPC, SCM servisi (canlı doğrulandı).
-- **Faz 5 (mevcut):** Sessiz Windows Hizmeti (`ByprocService`), sıfır-`.ps1` uygulama içi tek tık Kur/Kaldır, hafif native Win32 yönetim penceresi (`Byproc.exe`) ve isteğe bağlı tray modu.
-- **Faz 4:** Uygulama bazında `SOCKS5` / `HTTP Proxy` / `WireGuard` akış yönlendirme.
+- [x] **v0.1.0:** Süreç-bazlı DPI-bypass çekirdeği, Auto-Tune, Named Pipe IPC, SCM hizmeti (canlı doğrulandı).
+- [x] **v0.2.0 (mevcut):** Sessiz `ByprocService`, tek dosyalık `Byproc.exe` (~3.46 MiB), canlı ilerleme çubuğu + `DiagLog`, çok sağlayıcılı/loopback-korumalı `AutoDoh`, 19 adaylı çoklu hedef Auto-Tune ve IPv6 kontrolü.
+- [ ] **Faz 3.7:** Çalışma zamanı **Auto-Heal** (ISS profil değişiminde otomatik yeniden tarama) ve ses/STUN için `udp_fake` Auto-Tune seçimi.
+- [ ] **Faz 4:** Uygulama bazında `SOCKS5` / `HTTP Proxy` / `WireGuard` akış yönlendirme (DPI ile aşılamayan IP engelleri için).
 
-## Üçüncü Taraf & Lisans
+---
 
-Byproc **MIT** lisansı ile dağıtılır; ayrıntılar için [LICENSE](LICENSE) dosyasına bakın.
+## Lisans
 
-WinDivert (`vendor/windivert/LICENSE`) ayrı bir projedir ve kendi lisansı (LGPLv3 / GPLv2) altındadır; Byproc deposunda yalnızca `fetch-windivert.ps1` betiği bulunur.
+Byproc **MIT** lisansı ile dağıtılır — ayrıntılar için [LICENSE](LICENSE).
+
+[WinDivert](https://reqrypt.org/windivert.html) ayrı bir projedir ve kendi lisansı (LGPLv3 / GPLv2) altındadır; bu depoda WinDivert ikili dosyaları bulunmaz, yalnızca `scripts/fetch-windivert.ps1` betiği yer alır.
