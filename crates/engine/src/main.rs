@@ -60,6 +60,19 @@ struct Args {
     /// Stop and remove the Windows Service. Elevated.
     #[arg(long)]
     uninstall_service: bool,
+    /// Start the installed Windows Service (`ByprocService`). Elevated.
+    #[arg(long)]
+    start_service: bool,
+    /// Stop the running Windows Service (`ByprocService`). Elevated.
+    #[arg(long)]
+    stop_service: bool,
+    /// Copy runtime files into `%ProgramFiles%\Byproc` and install/start the
+    /// silent service (used by the standalone single-file `Byproc.exe`). Elevated.
+    #[arg(long)]
+    install_bundle: bool,
+    /// Optional path to the standalone `Byproc.exe` to copy into `%ProgramFiles%\Byproc`.
+    #[arg(long)]
+    ui_source: Option<PathBuf>,
 }
 
 fn init_tracing() {
@@ -107,6 +120,12 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
             Err("diag-capture: at least one layer failed to open".into())
         };
     }
+    if args.install_bundle {
+        let message = service_ctrl::install_bundle_to_program_files(args.ui_source.as_deref())
+            .map_err(|e| -> Box<dyn Error> { e.into() })?;
+        info!("{message}");
+        return Ok(());
+    }
     if args.install_service {
         let message =
             service_ctrl::install_service().map_err(|e| -> Box<dyn Error> { e.into() })?;
@@ -116,6 +135,16 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     if args.uninstall_service {
         let message =
             service_ctrl::uninstall_service().map_err(|e| -> Box<dyn Error> { e.into() })?;
+        info!("{message}");
+        return Ok(());
+    }
+    if args.start_service {
+        let message = service_ctrl::start_service().map_err(|e| -> Box<dyn Error> { e.into() })?;
+        info!("{message}");
+        return Ok(());
+    }
+    if args.stop_service {
+        let message = service_ctrl::stop_service().map_err(|e| -> Box<dyn Error> { e.into() })?;
         info!("{message}");
         return Ok(());
     }
@@ -185,6 +214,10 @@ mod tests {
             diag_sniff: None,
             install_service: false,
             uninstall_service: false,
+            start_service: false,
+            stop_service: false,
+            install_bundle: false,
+            ui_source: None,
         }
     }
 

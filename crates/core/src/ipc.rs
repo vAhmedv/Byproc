@@ -24,7 +24,9 @@ pub const ENGINE_PIPE_NAME: &str = r"\\.\pipe\byproc-ipc";
 /// 1.3 (Phase 3): `RunAutoTune` request; `Status` gains active profile,
 /// DNS status and last diagnosis; `RuleMetrics` gains UDP-fake and
 /// send-failure counters.
-pub const PROTOCOL_VERSION: &str = "1.3";
+/// 1.4 (Phase 5): `GetLogs` request + `Logs` response carrying bounded
+/// diagnostic lines and live Auto-Tune progress fields.
+pub const PROTOCOL_VERSION: &str = "1.4";
 
 /// One deduplicated running application, as reported to the tray.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +91,7 @@ pub enum Request {
     SetRules { config: AppConfig },
     ListActiveProcesses { include_system: bool },
     GetMetrics,
+    GetLogs,
     RunAutoTune,
     Shutdown,
 }
@@ -131,6 +134,14 @@ pub enum Response {
         bypassed_bytes: u64,
         packets_seen: u64,
         active_flows: u64,
+    },
+    Logs {
+        lines: Vec<String>,
+        autotune_running: bool,
+        autotune_step: usize,
+        autotune_total: usize,
+        autotune_current: String,
+        autotune_elapsed_ms: u64,
     },
     Error {
         message: String,
@@ -188,6 +199,7 @@ mod tests {
                 include_system: true,
             },
             Request::GetMetrics,
+            Request::GetLogs,
             Request::RunAutoTune,
             Request::Shutdown,
         ];
@@ -250,6 +262,14 @@ mod tests {
                 bypassed_bytes: 1024,
                 packets_seen: 7,
                 active_flows: 1,
+            },
+            Response::Logs {
+                lines: vec!["[13:40:00] [INFO] test".to_string()],
+                autotune_running: true,
+                autotune_step: 3,
+                autotune_total: 14,
+                autotune_current: "tr-goodbyedpi-5".to_string(),
+                autotune_elapsed_ms: 412,
             },
             Response::Error {
                 message: "boom".to_string(),

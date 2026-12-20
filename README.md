@@ -10,8 +10,8 @@ Byproc yalnızca seçtiğiniz `.exe` uygulamalarının (ve isteğe bağlı olara
 - **Sistem ağ ayarlarına dokunmaz:** Windows Registry proxy, adaptör DNS'i, `hosts` dosyası ve kalıcı route tablosu asla değiştirilmez.
 - **Çökme güvenliği (fail-safe):** Tüm WinDivert / OS kaynakları RAII (`Drop`) ile yönetilir; panic, kill veya servis durdurma sonrasında internet bozuk kalmaz.
 - **Anti-cheat dostu sıfır ayak izi:** Motor kapalıyken, duraklatıldığında veya aktif kural yokken tüm WinDivert handle'ları kapatılır ve boşta kalan sürücü durdurulur (`sc.exe query WinDivert == 1060`).
-- **Yetki ayrımı:** Ayrıcalıklı motor (`byproc-engine`) ile yetkisiz sistem tepsisi (`byproc-tray`) SDDL korumalı Named Pipe (`\\.\pipe\byproc-ipc`) üzerinden JSON-lines ile haberleşir.
-- **Sıfır şişkinlik:** Saf Rust (`std::thread` + minimal `windows-sys`). Release boyutları: `byproc-engine.exe` ~2.01 MiB, `byproc-tray.exe` ~1.14 MiB.
+- **Yetki ayrımı:** Ayrıcalıklı sessiz arka plan hizmeti (`byproc-engine.exe` / `ByprocService`) ile yetkisiz yönetim penceresi (`Byproc.exe`) SDDL korumalı Named Pipe (`\\.\pipe\byproc-ipc`) üzerinden JSON-lines ile haberleşir.
+- **Sıfır şişkinlik:** Saf Rust (`std::thread` + minimal `windows-sys`). Electron/WebView yok; pencere boşta bloklayan `GetMessageW` ile **%0 CPU** tüketir, sistem tepsisi ikonu varsayılan olarak **kapalıdır**.
 
 ## Mimari
 
@@ -19,7 +19,7 @@ Byproc yalnızca seçtiğiniz `.exe` uygulamalarının (ve isteğe bağlı olara
 |---|---|---|
 | `crates/core` (`byproc-core`) | TOML config şeması, saf `RuleMatcher`, JSON-lines IPC v1.3, saf Rust DPI & DNS wire-format modülleri | Yok (OS/async bağımlılığı yok) |
 | `crates/engine` (`byproc-engine`) | SCM servisi / `--console`, `WindowsProcessTracker`, dinamik `WinDivert 2.2.2-A` (`FLOW` + dar `NETWORK`), Auto-Tune, şeffaf WinHTTP DoH kurtarma | Admin / LocalSystem |
-| `crates/tray` (`byproc-tray`) | Sistem tepsisi UI, canlı durum/profil/DNS/paket özeti, kural yönetimi, tek tık Auto-Tune | Standart kullanıcı |
+| `crates/tray` (`Byproc.exe`) | Hafif native Win32 yönetim penceresi (tek tık Kur/Kaldır, kural ekle-çıkar, Auto-Tune) ve isteğe bağlı sistem tepsisi | Standart kullanıcı |
 
 Ayrıntılı mimari notlar için [ARCHITECTURE.md](ARCHITECTURE.md), geliştirme ve güvenlik kuralları için [AGENTS.md](AGENTS.md) dosyasına bakın.
 
@@ -61,7 +61,19 @@ cargo build --release --workspace
 
 [config.example.toml](config.example.toml) dosyasını `%APPDATA%\Byproc\config.toml` (veya servis için `%ProgramData%\Byproc\config.toml`) konumuna kopyalayıp düzenleyin. `--config` bayrağı ile özel bir dosya yolu da verilebilir.
 
-### 4. Çalıştırma
+### 4. Çalıştırma (Önerilen — Tek Dosya, Sessiz Windows Hizmeti)
+
+Tek dosyalı taşınabilir **`dist\Byproc.exe`** (~3.43 MiB) oluşturmak için (ikili dosyalar git'e eklenmez):
+
+```powershell
+.\scripts\build-standalone.ps1
+```
+
+1. Tek başına **`Byproc.exe`** dosyasını herhangi bir yere koyup açın ve **"Hizmet Olarak Kur"** düğmesine tıklayın (tek UAC onayı; PowerShell gerekmez).
+2. `Byproc` gerekli dosyaları `%ProgramFiles%\Byproc\` altına, varsayılan Discord kuralını `%ProgramData%\Byproc\config.toml` içine kopyalar, `ByprocService`'i başlatır ve Auto-Tune ile en iyi profili otomatik bulur (canlı ilerleme çubuğu + günlük).
+3. Kurulum ve Auto-Tune bittikten sonra **indirdiğiniz `Byproc.exe` dosyasını güvenle silebilirsiniz**; `ByprocService` bilgisayar her açıldığında tamamen sessizce çalışır. Ayarları tekrar açmak isterseniz `%ProgramFiles%\Byproc\Byproc.exe` dosyasını açabilirsiniz.
+
+İleri düzey / geliştirici komutları:
 
 ```powershell
 # Yalnızca config doğrulama (WinDivert yüklenmez)
@@ -73,21 +85,20 @@ cargo build --release --workspace
 # Tanılama: DLL yükleme ve katman açılış kodları
 .\target\release\byproc-engine.exe --diag-capture --windivert-dir vendor\windivert
 
-# Windows Service kurulum / kaldırma (Yönetici kabuğunda)
+# Windows Service kurulum / başlatma / durdurma / kaldırma (Yönetici kabuğunda)
 .\target\release\byproc-engine.exe --install-service
+.\target\release\byproc-engine.exe --start-service
+.\target\release\byproc-engine.exe --stop-service
 .\target\release\byproc-engine.exe --uninstall-service
-
-# Sistem tepsisi (yetkisiz kullanıcı oturumunda)
-.\target\release\byproc-tray.exe
 ```
 
 > **Not:** `WinDivert.dll` dosyası `WinDivert64.sys` dosyasını kendi bulunduğu klasörde arar. Dağıtımda ikisi `byproc-engine.exe` ile aynı klasörde (veya `--windivert-dir` ile gösterilen klasörde) bulunmalıdır. Sistemde farklı imzalı bir `WinDivert` sürücüsü (örn. başka bir DPI aracı) yüklüyse çakışmayı önlemek için önce eski aracı durdurup sürücüsünü boşaltın.
 
 ## Yol Haritası
 
-- **v0.1.0 (mevcut):** DPI-bypass çekirdeği, Auto-Tune, şeffaf DoH kurtarma, Named Pipe IPC, SCM servisi ve sistem tepsisi (canlı doğrulandı).
+- **v0.1.0:** DPI-bypass çekirdeği, Auto-Tune, şeffaf DoH kurtarma, Named Pipe IPC, SCM servisi (canlı doğrulandı).
+- **Faz 5 (mevcut):** Sessiz Windows Hizmeti (`ByprocService`), sıfır-`.ps1` uygulama içi tek tık Kur/Kaldır, hafif native Win32 yönetim penceresi (`Byproc.exe`) ve isteğe bağlı tray modu.
 - **Faz 4:** Uygulama bazında `SOCKS5` / `HTTP Proxy` / `WireGuard` akış yönlendirme.
-- **Faz 5:** Tek tık kurulum/kaldırma betikleri, UAC'siz otomatik başlatma ve hafif native durum/kural yönetim penceresi.
 
 ## Üçüncü Taraf & Lisans
 

@@ -6,8 +6,9 @@
 //! lives in [`EngineState::handle_request`] so it is unit-testable without
 //! sockets.
 
-use crate::autotune::{NetworkWatcher, ProfileCache};
+use crate::autotune::{AutoTuneEvent, NetworkWatcher, ProfileCache};
 use crate::capture::{CaptureLayer, MockPacketCapture, PacketCapture};
+use crate::diag::DiagLog;
 use crate::dns::{self, DnsResolver, DnsStatus};
 use crate::pipe_server::PipeServer;
 use crate::shutdown::{install_ctrlc_handler, ShutdownSignal};
@@ -315,6 +316,28 @@ fn validate_config(config: &AppConfig) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Default, Clone)]
+struct AutoTuneProgress {
+    running: bool,
+    step: usize,
+    total: usize,
+    current: String,
+    started_at: Option<Instant>,
+    last_elapsed_ms: u64,
+}
+
+impl AutoTuneProgress {
+    fn elapsed_ms(&self) -> u64 {
+        if self.running {
+            self.started_at.map_or(0, |t| {
+                u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
+            })
+        } else {
+            self.last_elapsed_ms
+        }
+    }
+}
+
 pub struct EngineState {
     config_path: PathBuf,
     config: RwLock<AppConfig>,
@@ -328,6 +351,8 @@ pub struct EngineState {
     active_profile_name: Mutex<String>,
     last_diagnosis: Mutex<String>,
     network_cache: ProfileCache,
+    diag: Arc<DiagLog>,
+    autotune_progress: Arc<Mutex<AutoTuneProgress>>,
 }
 
 impl std::fmt::Debug for EngineState {
@@ -357,6 +382,22 @@ impl EngineState {
             Some(parent) if !parent.as_os_str().is_empty() => parent.join("network_profiles.toml"),
             _ => PathBuf::from("network_profiles.toml"),
         };
+        let log_path = match config_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join("engine.log"),
+            _ => PathBuf::from("engine.log"),
+        };
+        let diag = Arc::new(DiagLog::new(Some(log_path)));
+        diag.info(format!(
+            "engine initialized: config={} rules={} dns={} profile={}",
+            config_path.display(),
+            config.rules.len(),
+            dns_status.as_str(),
+            if active_profile_name.is_empty() {
+                "-"
+            } else {
+                active_profile_name.as_str()
+            }
+        ));
         Self {
             config_path,
             config: RwLock::new(config),
@@ -370,6 +411,8 @@ impl EngineState {
             active_profile_name: Mutex::new(active_profile_name),
             last_diagnosis: Mutex::new(String::new()),
             network_cache: ProfileCache::new(cache_path),
+            diag,
+            autotune_progress: Arc::new(Mutex::new(AutoTuneProgress::default())),
         }
     }
 
@@ -449,17 +492,31 @@ impl EngineState {
         if desired && !was_active {
             let opts = self.make_open_opts(udp_any, dns_active);
             match backend.acquire(opts) {
-                Ok(()) => info!(backend = %backend.name(), "capture acquired"),
-                Err(e) => warn!(
-                    error = %e,
-                    backend = %backend.name(),
-                    "capture unavailable; engine continues without capture \
-                     (check WinDivert.dll placement and Administrator rights)"
-                ),
+                Ok(()) => {
+                    info!(backend = %backend.name(), "capture acquired");
+                    self.diag
+                        .info(format!("capture acquired: backend={}", backend.name()));
+                }
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        backend = %backend.name(),
+                        "capture unavailable; engine continues without capture \
+                         (check WinDivert.dll placement and Administrator rights)"
+                    );
+                    self.diag.error(format!(
+                        "capture open failed (backend={}): {e}",
+                        backend.name()
+                    ));
+                }
             }
         } else if !desired && was_active {
             backend.release();
             info!(backend = %backend.name(), "capture released (zero footprint)");
+            self.diag.info(format!(
+                "capture released ({}): zero footprint",
+                backend.name()
+            ));
         }
     }
 
@@ -500,11 +557,162 @@ impl EngineState {
         self.reconcile_capture();
     }
 
+    fn lock_progress(&self) -> std::sync::MutexGuard<'_, AutoTuneProgress> {
+        match self.autotune_progress.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        }
+    }
+
+    /// Start Auto-Tune on a background thread if not already running so IPC
+    /// callers (the native UI) never block and can poll live progress.
+    pub fn start_autotune_async(self: &Arc<Self>) -> String {
+        {
+            let mut prog = self.lock_progress();
+            if prog.running {
+                return "Auto-Tune zaten çalışıyor...".to_string();
+            }
+            prog.running = true;
+            prog.step = 0;
+            prog.total = crate::autotune::strategy_ladder().len();
+            prog.current = "Bağlantı sınıflandırılıyor...".to_string();
+            prog.started_at = Some(Instant::now());
+            prog.last_elapsed_ms = 0;
+        }
+        let cloned = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("byproc-autotune".to_string())
+            .spawn(move || {
+                let summary = cloned.run_autotune_tracked();
+                lock_string(&cloned.last_diagnosis).clone_from(&summary);
+                cloned.diag.info(format!("Auto-Tune done: {summary}"));
+            });
+        if let Err(e) = spawned {
+            let mut prog = self.lock_progress();
+            prog.running = false;
+            let msg = format!("Auto-Tune thread başlatılamadı: {e}");
+            self.diag.error(&msg);
+            return msg;
+        }
+        "Auto-Tune başlatıldı...".to_string()
+    }
+
     /// Run classification + probe ladder now; applies and caches a winner.
     pub fn run_autotune_now(&self) -> String {
-        let summary = self.run_autotune_inner();
+        {
+            let mut prog = self.lock_progress();
+            if prog.running {
+                return "Auto-Tune zaten çalışıyor...".to_string();
+            }
+            prog.running = true;
+            prog.step = 0;
+            prog.total = crate::autotune::strategy_ladder().len();
+            prog.current = "Bağlantı sınıflandırılıyor...".to_string();
+            prog.started_at = Some(Instant::now());
+            prog.last_elapsed_ms = 0;
+        }
+        let summary = self.run_autotune_tracked();
         lock_string(&self.last_diagnosis).clone_from(&summary);
+        self.diag.info(format!("Auto-Tune done: {summary}"));
         summary
+    }
+
+    fn run_autotune_tracked(&self) -> String {
+        let summary = self.run_autotune_inner();
+        let mut prog = self.lock_progress();
+        prog.last_elapsed_ms = prog.started_at.map_or(0, |t| {
+            u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+        prog.running = false;
+        prog.current = String::new();
+        summary
+    }
+
+    fn resolve_autotune_targets(
+        &self,
+    ) -> Result<
+        (
+            std::net::IpAddr,
+            Vec<crate::autotune::ProbeTarget>,
+            Option<crate::autotune::ProbeTarget>,
+        ),
+        String,
+    > {
+        let resolve_host = |host: &str| -> Vec<std::net::IpAddr> {
+            if self.dns_status().needs_recovery() {
+                self.dns_resolver.resolve(host)
+            } else {
+                dns::system_resolve(host)
+            }
+        };
+        let ips = resolve_host(crate::autotune::PROBE_TARGET_HOST);
+        let Some(ip) = ips
+            .iter()
+            .copied()
+            .find(std::net::IpAddr::is_ipv4)
+            .or_else(|| ips.first().copied())
+        else {
+            return Err(format!(
+                "auto-tune: could not resolve {}",
+                crate::autotune::PROBE_TARGET_HOST
+            ));
+        };
+        let mut confirm_targets = Vec::new();
+        for host in crate::autotune::PROBE_CONFIRM_HOSTS {
+            let host_ips = resolve_host(host);
+            if let Some(target_ip) = host_ips
+                .iter()
+                .copied()
+                .find(std::net::IpAddr::is_ipv4)
+                .or_else(|| host_ips.first().copied())
+            {
+                confirm_targets.push(crate::autotune::ProbeTarget {
+                    host,
+                    ip: target_ip,
+                });
+            } else {
+                self.diag
+                    .warn(format!("auto-tune: could not resolve confirm host {host}"));
+            }
+        }
+        let ipv6_target = ips
+            .iter()
+            .copied()
+            .find(std::net::IpAddr::is_ipv6)
+            .map(|v6| crate::autotune::ProbeTarget {
+                host: crate::autotune::PROBE_TARGET_HOST,
+                ip: v6,
+            });
+        Ok((ip, confirm_targets, ipv6_target))
+    }
+
+    fn record_autotune_event(&self, event: AutoTuneEvent) {
+        match event {
+            AutoTuneEvent::Diagnosed { detail, .. } => {
+                self.diag.info(format!("Auto-Tune diagnosis: {detail}"));
+            }
+            AutoTuneEvent::Testing { step, total, name } => {
+                let mut prog = self.lock_progress();
+                prog.step = step;
+                prog.total = total;
+                prog.current = name.to_string();
+            }
+            AutoTuneEvent::CandidateDone {
+                step,
+                total,
+                name,
+                passed,
+                detail,
+            } => {
+                let tag = if passed { "PASS" } else { "FAIL" };
+                self.diag
+                    .info(format!("[{step}/{total}] {name}: {tag} — {detail}"));
+            }
+            AutoTuneEvent::Ipv6Check { passed, detail } => {
+                let tag = if passed { "PASS" } else { "INFO" };
+                self.diag.info(format!("IPv6 check [{tag}]: {detail}"));
+            }
+        }
     }
 
     fn run_autotune_inner(&self) -> String {
@@ -513,21 +721,40 @@ impl EngineState {
             backend.flow_table()
         };
         let Some(table) = table else {
-            return "auto-tune unavailable: live WinDivert backend required".to_string();
+            let msg = "auto-tune unavailable: live WinDivert backend required".to_string();
+            self.diag.warn(&msg);
+            return msg;
         };
-        let ips = if self.dns_status().needs_recovery() {
-            self.dns_resolver
-                .resolve(crate::autotune::PROBE_TARGET_HOST)
+        let (ip, confirm_targets, ipv6_target) = match self.resolve_autotune_targets() {
+            Ok(resolved) => resolved,
+            Err(msg) => {
+                self.diag.error(&msg);
+                return msg;
+            }
+        };
+        let confirm_desc = if confirm_targets.is_empty() {
+            "-".to_string()
         } else {
-            dns::system_resolve(crate::autotune::PROBE_TARGET_HOST)
+            confirm_targets
+                .iter()
+                .map(|t| format!("{} ({})", t.host, t.ip))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
-        let Some(ip) = ips.first().copied() else {
-            return format!(
-                "auto-tune: could not resolve {}",
-                crate::autotune::PROBE_TARGET_HOST
-            );
-        };
-        let outcome = crate::autotune::run_autotune(&table, ip);
+        self.diag.info(format!(
+            "Auto-Tune started: target={} ({ip}) confirm=[{confirm_desc}] ipv6={}",
+            crate::autotune::PROBE_TARGET_HOST,
+            ipv6_target
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |t| t.ip.to_string())
+        ));
+        let outcome = crate::autotune::run_autotune_multi_with_progress(
+            &table,
+            ip,
+            &confirm_targets,
+            ipv6_target.as_ref(),
+            |event| self.record_autotune_event(event),
+        );
         match outcome.diagnosis {
             crate::autotune::Diagnosis::NoDpiNeeded => {
                 "no DPI detected on discord.com (no profile needed)".to_string()
@@ -557,11 +784,20 @@ impl EngineState {
         }
     }
 
+    /// Record a diagnostic line in the bounded ring buffer and `engine.log`.
+    pub fn log_diag(&self, line: impl AsRef<str>) {
+        self.diag.info(line);
+    }
+
     /// Network-change handler (watcher thread): reclassify DNS, then apply
     /// the cached profile for the new fingerprint or re-tune from scratch.
     pub fn on_network_changed(&self) {
         let mode = self.read_config().dns_mode;
-        let (status, _ips) = dns::classify_dns(crate::autotune::PROBE_TARGET_HOST, mode);
+        let dns_diag = dns::classify_dns_detail(crate::autotune::PROBE_TARGET_HOST, mode);
+        let status = dns_diag.status;
+        let dns_line = dns_diag.format_log(crate::autotune::PROBE_TARGET_HOST);
+        info!(%dns_line, "DNS path reclassified after network change");
+        self.diag.info(dns_line);
         match self.dns_status.lock() {
             Ok(mut guard) => *guard = status,
             Err(poisoned) => *poisoned.into_inner() = status,
@@ -578,7 +814,7 @@ impl EngineState {
         self.reconcile_capture();
     }
 
-    pub fn handle_request(&self, request: &Request) -> Response {
+    pub fn handle_request(self: &Arc<Self>, request: &Request) -> Response {
         match request {
             Request::GetStatus => {
                 let config = self.read_config();
@@ -613,6 +849,11 @@ impl EngineState {
             Request::ToggleEngine { enabled } => {
                 self.enabled
                     .store(*enabled, std::sync::atomic::Ordering::SeqCst);
+                self.diag.info(if *enabled {
+                    "engine resumed via IPC"
+                } else {
+                    "engine paused via IPC (WinDivert released)"
+                });
                 self.reconcile_capture();
                 Response::Ack {
                     message: if *enabled {
@@ -624,8 +865,10 @@ impl EngineState {
             }
             Request::SetRules { config } => {
                 if let Err(e) = validate_config(config) {
+                    self.diag.warn(format!("SetRules rejected: {e}"));
                     Response::Error { message: e }
                 } else if let Err(e) = atomic_write_config(&self.config_path, config) {
+                    self.diag.error(format!("SetRules persist failed: {e}"));
                     Response::Error {
                         message: format!("failed to persist config: {e}"),
                     }
@@ -638,6 +881,8 @@ impl EngineState {
                         *slot = config.clone();
                     }
                     self.tracker.set_rules(config);
+                    self.diag
+                        .info(format!("rules updated ({} rules)", config.rules.len()));
                     self.reconcile_capture();
                     Response::Ack {
                         message: format!("rules updated ({} rules)", config.rules.len()),
@@ -648,12 +893,37 @@ impl EngineState {
                 apps: self.tracker.list_running_apps(*include_system),
             },
             Request::GetMetrics => self.build_metrics(),
+            Request::GetLogs => self.build_logs_response(),
             Request::RunAutoTune => Response::Ack {
-                message: self.run_autotune_now(),
+                message: self.start_autotune_async(),
             },
-            Request::Shutdown => Response::Ack {
-                message: "shutting down".to_string(),
-            },
+            Request::Shutdown => {
+                self.diag.info("shutdown requested via IPC");
+                Response::Ack {
+                    message: "shutting down".to_string(),
+                }
+            }
+        }
+    }
+
+    fn build_logs_response(&self) -> Response {
+        let (running, step, total, current, elapsed_ms) = {
+            let prog = self.lock_progress();
+            (
+                prog.running,
+                prog.step,
+                prog.total,
+                prog.current.clone(),
+                prog.elapsed_ms(),
+            )
+        };
+        Response::Logs {
+            lines: self.diag.snapshot(),
+            autotune_running: running,
+            autotune_step: step,
+            autotune_total: total,
+            autotune_current: current,
+            autotune_elapsed_ms: elapsed_ms,
         }
     }
 
@@ -784,9 +1054,10 @@ pub fn run_engine(
     }
 
     // DNS path classification (zero-settings: compare-only in Auto mode).
-    let (dns_status, _doh_ips) =
-        dns::classify_dns(crate::autotune::PROBE_TARGET_HOST, config.dns_mode);
-    info!(dns_status = %dns_status.as_str(), "DNS path classified");
+    let dns_diag = dns::classify_dns_detail(crate::autotune::PROBE_TARGET_HOST, config.dns_mode);
+    let dns_status = dns_diag.status;
+    let dns_log_line = dns_diag.format_log(crate::autotune::PROBE_TARGET_HOST);
+    info!(dns_status = %dns_status.as_str(), %dns_log_line, "DNS path classified");
 
     // Per-network profile cache preload (before tracker/state creation so
     // the cached profile is the live one from the first packet).
@@ -833,6 +1104,7 @@ pub fn run_engine(
         dns_status,
         active_profile_name,
     ));
+    state.log_diag(dns_log_line);
     state.reconcile_capture();
 
     let server = PipeServer::start(Arc::clone(&state), &opts.pipe_name)?;

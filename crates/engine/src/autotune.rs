@@ -27,7 +27,15 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 
 pub const PROBE_RULE_ID: &str = "__probe__";
 pub const PROBE_TARGET_HOST: &str = "discord.com";
+pub const PROBE_CONFIRM_HOSTS: [&str; 2] = ["gateway.discord.gg", "cdn.discordapp.com"];
 pub const PROBE_PORT: u16 = 443;
+
+/// Resolved hostname + IP pair used for multi-target and IPv6 confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeTarget {
+    pub host: &'static str,
+    pub ip: IpAddr,
+}
 
 /// `MIB_IPFORWARDROW` is 10 u32 fields (40 bytes) on all supported targets.
 const MIB_FORWARD_ROW_LEN: usize = 40;
@@ -56,6 +64,61 @@ pub struct AutoTuneOutcome {
     pub winner_profile: Option<DpiProfile>,
     pub elapsed_ms: u128,
     pub tried: Vec<&'static str>,
+}
+
+/// Detailed result of one probe connection for live Auto-Tune diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeDetail {
+    ServerHello { ms: u64 },
+    Rst { ms: u64 },
+    TlsAlert { code: u8, ms: u64 },
+    Timeout { ms: u64 },
+    ConnectError { message: String },
+    WriteError { message: String },
+    UnexpectedBytes { len: usize, ms: u64 },
+}
+
+impl ProbeDetail {
+    pub fn passed(&self) -> bool {
+        matches!(self, Self::ServerHello { .. })
+    }
+
+    pub fn format_short(&self) -> String {
+        match self {
+            Self::ServerHello { ms } => format!("PASS ServerHello ({ms} ms)"),
+            Self::Rst { ms } => format!("RST ({ms} ms)"),
+            Self::TlsAlert { code, ms } => format!("TLS alert 0x{code:02x} ({ms} ms)"),
+            Self::Timeout { ms } => format!("TIMEOUT ({ms} ms)"),
+            Self::ConnectError { message } => format!("bağlantı hatası: {message}"),
+            Self::WriteError { message } => format!("gönderim hatası: {message}"),
+            Self::UnexpectedBytes { len, ms } => format!("beklenmeyen yanıt ({len} B, {ms} ms)"),
+        }
+    }
+}
+
+/// Live progress event emitted by [`run_autotune_with_progress`].
+#[derive(Debug, Clone)]
+pub enum AutoTuneEvent {
+    Diagnosed {
+        diagnosis: Diagnosis,
+        detail: String,
+    },
+    Testing {
+        step: usize,
+        total: usize,
+        name: &'static str,
+    },
+    CandidateDone {
+        step: usize,
+        total: usize,
+        name: &'static str,
+        passed: bool,
+        detail: String,
+    },
+    Ipv6Check {
+        passed: bool,
+        detail: String,
+    },
 }
 
 /// Classify the path to `ip:port`: SYN probe, then one raw `ClientHello`.
@@ -96,6 +159,26 @@ fn base_profile() -> DpiProfile {
     }
 }
 
+fn fixed_ttl_profile(ttl: u8) -> DpiProfile {
+    let mut profile = base_profile();
+    profile.split_mode = Some(SplitMode::PayloadOffset(2));
+    profile.fake_mode = Some(FakeMode::FixedTtl(ttl));
+    profile.fake_repeats = 4;
+    profile
+}
+
+fn md5sig_profile(fake_mode: Option<FakeMode>, fake_ttl: Option<u8>, seq_pos: usize) -> DpiProfile {
+    let mut profile = base_profile();
+    profile.split_mode = Some(SplitMode::PayloadOffset(seq_pos));
+    profile.reverse_order = seq_pos == 1;
+    profile.seqovl = (seq_pos == 1).then_some(1);
+    profile.fake_ttl = fake_ttl;
+    profile.fake_mode = fake_mode;
+    profile.md5sig = true;
+    profile.fake_repeats = 2;
+    profile
+}
+
 /// Ordered candidate ladder, lightest first (TR-ISP evidence based).
 pub fn strategy_ladder() -> Vec<(&'static str, DpiProfile)> {
     let mut disorder = base_profile();
@@ -129,53 +212,28 @@ pub fn strategy_ladder() -> Vec<(&'static str, DpiProfile)> {
     combo.fake_repeats = 4;
     combo.seqovl = Some(1);
 
-    let mut fake5 = base_profile();
-    fake5.split_mode = Some(SplitMode::PayloadOffset(2));
-    fake5.fake_mode = Some(FakeMode::FixedTtl(5));
-    fake5.fake_repeats = 4;
+    // Multi-point split with lossless seqovl (works across varied middleboxes).
+    let mut multisplit = base_profile();
+    multisplit.split_mode = Some(SplitMode::MultiSplit(vec![1, 40]));
+    multisplit.seqovl = Some(1);
 
-    let mut fake8 = base_profile();
-    fake8.split_mode = Some(SplitMode::PayloadOffset(2));
-    fake8.fake_mode = Some(FakeMode::FixedTtl(8));
-    fake8.fake_repeats = 4;
+    // Fake-in-middle reverse disorder (zapret fakeddisorder style).
+    let mut fakeddisorder = fixed_ttl_profile(3);
+    fakeddisorder.reverse_order = true;
+    fakeddisorder.fake_in_middle = true;
+    fakeddisorder.fake_repeats = 2;
 
-    // GoodbyeDPI-Turkey presets: `-5/-9 --set-ttl 3|4` (also `--set-ttl 2`).
-    let mut fake3 = base_profile();
-    fake3.split_mode = Some(SplitMode::PayloadOffset(2));
-    fake3.fake_mode = Some(FakeMode::FixedTtl(3));
-    fake3.fake_repeats = 4;
+    // Realistic-size (~517 B) padded benign fake ClientHello.
+    let mut padded517 = fixed_ttl_profile(3);
+    padded517.reverse_order = true;
+    padded517.fake_padding = Some(517);
+    padded517.fake_repeats = 2;
 
-    let mut fake4 = base_profile();
-    fake4.split_mode = Some(SplitMode::PayloadOffset(2));
-    fake4.fake_mode = Some(FakeMode::FixedTtl(4));
-    fake4.fake_repeats = 4;
-
-    let mut fake2 = base_profile();
-    fake2.split_mode = Some(SplitMode::PayloadOffset(2));
-    fake2.fake_mode = Some(FakeMode::FixedTtl(2));
-    fake2.fake_repeats = 4;
-
-    // SplitWire zapret Superonline preset: fake + md5sig fooling (option 19).
-    let mut md5sig = base_profile();
-    md5sig.split_mode = Some(SplitMode::PayloadOffset(2));
-    md5sig.md5sig = true;
-    md5sig.fake_repeats = 2;
-
-    // Superonline alternatif: fake + md5sig + ttl=3.
-    let mut md5sig_ttl3 = base_profile();
-    md5sig_ttl3.split_mode = Some(SplitMode::PayloadOffset(2));
-    md5sig_ttl3.fake_mode = Some(FakeMode::FixedTtl(3));
-    md5sig_ttl3.md5sig = true;
-    md5sig_ttl3.fake_repeats = 2;
-
-    // zapret config: fake tcp_md5 + tcp_seq=-10000 + multidisorder pos=1.
-    let mut md5sig_badseq = base_profile();
-    md5sig_badseq.split_mode = Some(SplitMode::PayloadOffset(1));
-    md5sig_badseq.reverse_order = true;
-    md5sig_badseq.seqovl = Some(1);
-    md5sig_badseq.fake_mode = Some(FakeMode::WrongSeq { offset: -10000 });
-    md5sig_badseq.md5sig = true;
-    md5sig_badseq.fake_repeats = 2;
+    // Corrupted TCP Timestamp option (kind 8) decoy fake.
+    let mut badts = fixed_ttl_profile(3);
+    badts.reverse_order = true;
+    badts.badts = true;
+    badts.fake_repeats = 2;
 
     let mut wrong_cksum = base_profile();
     wrong_cksum.split_mode = Some(SplitMode::PayloadOffset(2));
@@ -190,27 +248,54 @@ pub fn strategy_ladder() -> Vec<(&'static str, DpiProfile)> {
         ("tr-zapret-badseq", badseq),
         ("tr-goodbyedpi-5", auto),
         ("tr-combo-badseq-autottl", combo),
-        ("tr-fake-ttl-5", fake5),
-        ("tr-fake-ttl-8", fake8),
-        ("tr-fake-ttl-3", fake3),
-        ("tr-fake-ttl-4", fake4),
-        ("tr-fake-ttl-2", fake2),
-        ("tr-md5sig", md5sig),
-        ("tr-md5sig-ttl3", md5sig_ttl3),
-        ("tr-md5sig-badseq", md5sig_badseq),
+        ("tr-multisplit-1-40", multisplit),
+        ("tr-fakeddisorder-ttl3", fakeddisorder),
+        ("tr-padded-fake-517", padded517),
+        ("tr-badts-ttl3", badts),
+        ("tr-fake-ttl-5", fixed_ttl_profile(5)),
+        ("tr-fake-ttl-8", fixed_ttl_profile(8)),
+        ("tr-fake-ttl-3", fixed_ttl_profile(3)),
+        ("tr-fake-ttl-4", fixed_ttl_profile(4)),
+        ("tr-fake-ttl-2", fixed_ttl_profile(2)),
+        ("tr-md5sig", md5sig_profile(None, None, 2)),
+        (
+            "tr-md5sig-ttl3",
+            md5sig_profile(Some(FakeMode::FixedTtl(3)), None, 2),
+        ),
+        (
+            "tr-md5sig-badseq",
+            md5sig_profile(Some(FakeMode::WrongSeq { offset: -10000 }), None, 1),
+        ),
+        (
+            "tr-md5sig-ttl3-badseq",
+            md5sig_profile(Some(FakeMode::WrongSeq { offset: -10000 }), Some(3), 1),
+        ),
         ("tr-wrong-chksum", wrong_cksum),
         ("clean-sni-split", clean),
     ]
 }
 
-/// One isolated probe attempt with `candidate` pre-seeded in the flow table.
-pub fn probe_once(table: &FlowTable, candidate: &DpiProfile, ip: IpAddr, port: u16) -> bool {
+/// One isolated probe attempt against an explicit SNI hostname and endpoint.
+pub fn probe_once_host(
+    table: &FlowTable,
+    candidate: &DpiProfile,
+    host: &str,
+    ip: IpAddr,
+    port: u16,
+) -> ProbeDetail {
     let addr = SocketAddr::new(ip, port);
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else {
-        return false;
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+        Ok(s) => s,
+        Err(e) => {
+            return ProbeDetail::ConnectError {
+                message: e.to_string(),
+            };
+        }
     };
     let Ok(local) = stream.local_addr() else {
-        return false;
+        return ProbeDetail::ConnectError {
+            message: "local_addr failed".to_string(),
+        };
     };
     let key = FlowKey {
         protocol: 6,
@@ -221,35 +306,172 @@ pub fn probe_once(table: &FlowTable, candidate: &DpiProfile, ip: IpAddr, port: u
     };
     table.insert(key.clone(), PROBE_RULE_ID.to_string(), candidate.clone());
     let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
-    let hello = build_client_hello_payload(PROBE_TARGET_HOST);
-    let sent = stream.write_all(&hello).is_ok();
-    let mut buf = [0u8; 2048];
-    let ok = sent
-        && matches!(stream.read(&mut buf), Ok(n) if n >= 6 && looks_like_server_hello(&buf[..n]));
+    let hello = build_client_hello_payload(host);
+    let sent_at = Instant::now();
+    let detail = if let Err(e) = stream.write_all(&hello) {
+        ProbeDetail::WriteError {
+            message: e.to_string(),
+        }
+    } else {
+        let mut buf = [0u8; 2048];
+        match stream.read(&mut buf) {
+            Ok(n) if n >= 6 && looks_like_server_hello(&buf[..n]) => ProbeDetail::ServerHello {
+                ms: u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            },
+            Ok(n) if n >= 7 && buf[0] == 0x15 => ProbeDetail::TlsAlert {
+                code: buf[6],
+                ms: u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            },
+            Ok(0) => ProbeDetail::Rst {
+                ms: u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            },
+            Ok(n) => ProbeDetail::UnexpectedBytes {
+                len: n,
+                ms: u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => ProbeDetail::Rst {
+                ms: u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            },
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                ProbeDetail::Timeout {
+                    ms: u64::try_from(sent_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                }
+            }
+            Err(e) => ProbeDetail::ConnectError {
+                message: e.to_string(),
+            },
+        }
+    };
     table.remove(&key);
     drop(stream);
-    ok
+    detail
 }
 
-fn probe_twice(table: &FlowTable, candidate: &DpiProfile, ip: IpAddr, port: u16) -> bool {
-    probe_once(table, candidate, ip, port) && probe_once(table, candidate, ip, port)
+/// One isolated probe attempt returning a detailed outcome.
+pub fn probe_once_detail(
+    table: &FlowTable,
+    candidate: &DpiProfile,
+    ip: IpAddr,
+    port: u16,
+) -> ProbeDetail {
+    probe_once_host(table, candidate, PROBE_TARGET_HOST, ip, port)
 }
 
-/// Full auto-tune run: classify, then walk the ladder until a candidate
-/// passes two consecutive probes.
-pub fn run_autotune(table: &FlowTable, ip: IpAddr) -> AutoTuneOutcome {
+/// One isolated probe attempt with `candidate` pre-seeded in the flow table.
+pub fn probe_once(table: &FlowTable, candidate: &DpiProfile, ip: IpAddr, port: u16) -> bool {
+    probe_once_detail(table, candidate, ip, port).passed()
+}
+
+fn confirm_targets_with<F>(confirm_targets: &[ProbeTarget], mut probe_fn: F) -> (bool, String)
+where
+    F: FnMut(&ProbeTarget) -> ProbeDetail,
+{
+    let mut parts = Vec::with_capacity(confirm_targets.len());
+    for target in confirm_targets {
+        let detail = probe_fn(target);
+        let short = detail.format_short();
+        if !detail.passed() {
+            return (false, format!("{}: {short}", target.host));
+        }
+        parts.push(format!("{}: {short}", target.host));
+    }
+    (true, parts.join(" | "))
+}
+
+fn probe_twice_detail(
+    table: &FlowTable,
+    candidate: &DpiProfile,
+    ip: IpAddr,
+    port: u16,
+) -> (bool, String) {
+    let first = probe_once_detail(table, candidate, ip, port);
+    if !first.passed() {
+        return (false, first.format_short());
+    }
+    let second = probe_once_detail(table, candidate, ip, port);
+    if !second.passed() {
+        return (false, format!("2. deneme: {}", second.format_short()));
+    }
+    (true, format!("2/2 {}", second.format_short()))
+}
+
+/// Full auto-tune run with multi-target confirmation and optional IPv6 check.
+pub fn run_autotune_multi_with_progress<F>(
+    table: &FlowTable,
+    primary_ip: IpAddr,
+    confirm_targets: &[ProbeTarget],
+    ipv6_target: Option<&ProbeTarget>,
+    mut on_event: F,
+) -> AutoTuneOutcome
+where
+    F: FnMut(AutoTuneEvent),
+{
     let started = Instant::now();
-    let diagnosis = classify_target(ip, PROBE_PORT);
+    let diagnosis = classify_target(primary_ip, PROBE_PORT);
+    on_event(AutoTuneEvent::Diagnosed {
+        diagnosis,
+        detail: format!("{primary_ip}:{PROBE_PORT} -> {}", diagnosis.as_str()),
+    });
     let mut tried: Vec<&'static str> = Vec::new();
     let mut winner: Option<(&'static str, DpiProfile)> = None;
     if diagnosis == Diagnosis::SniDpi {
-        for (name, candidate) in strategy_ladder() {
+        let ladder = strategy_ladder();
+        let total = ladder.len();
+        for (idx, (name, candidate)) in ladder.into_iter().enumerate() {
+            let step = idx + 1;
             tried.push(name);
-            if probe_twice(table, &candidate, ip, PROBE_PORT) {
+            on_event(AutoTuneEvent::Testing { step, total, name });
+            let (primary_ok, primary_detail) =
+                probe_twice_detail(table, &candidate, primary_ip, PROBE_PORT);
+            if !primary_ok {
+                on_event(AutoTuneEvent::CandidateDone {
+                    step,
+                    total,
+                    name,
+                    passed: false,
+                    detail: primary_detail,
+                });
+                continue;
+            }
+            if confirm_targets.is_empty() {
+                on_event(AutoTuneEvent::CandidateDone {
+                    step,
+                    total,
+                    name,
+                    passed: true,
+                    detail: primary_detail,
+                });
+                winner = Some((name, candidate));
+                break;
+            }
+            let (confirm_ok, confirm_detail) = confirm_targets_with(confirm_targets, |target| {
+                probe_once_host(table, &candidate, target.host, target.ip, PROBE_PORT)
+            });
+            let detail = format!("{PROBE_TARGET_HOST} {primary_detail} | {confirm_detail}");
+            on_event(AutoTuneEvent::CandidateDone {
+                step,
+                total,
+                name,
+                passed: confirm_ok,
+                detail,
+            });
+            if confirm_ok {
                 winner = Some((name, candidate));
                 break;
             }
         }
+    }
+    if let (Some((_, ref profile)), Some(v6)) = (&winner, ipv6_target) {
+        let detail = probe_once_host(table, profile, v6.host, v6.ip, PROBE_PORT);
+        on_event(AutoTuneEvent::Ipv6Check {
+            passed: detail.passed(),
+            detail: format!("{} [{}]: {}", v6.host, v6.ip, detail.format_short()),
+        });
     }
     AutoTuneOutcome {
         diagnosis,
@@ -258,6 +480,20 @@ pub fn run_autotune(table: &FlowTable, ip: IpAddr) -> AutoTuneOutcome {
         elapsed_ms: started.elapsed().as_millis(),
         tried,
     }
+}
+
+/// Full auto-tune run emitting step-by-step diagnostics via `on_event`.
+pub fn run_autotune_with_progress<F>(table: &FlowTable, ip: IpAddr, on_event: F) -> AutoTuneOutcome
+where
+    F: FnMut(AutoTuneEvent),
+{
+    run_autotune_multi_with_progress(table, ip, &[], None, on_event)
+}
+
+/// Full auto-tune run: classify, then walk the ladder until a candidate
+/// passes two consecutive probes.
+pub fn run_autotune(table: &FlowTable, ip: IpAddr) -> AutoTuneOutcome {
+    run_autotune_with_progress(table, ip, |_| {})
 }
 
 // ---------------------------------------------------------------------------
@@ -505,10 +741,69 @@ mod tests {
     #[test]
     fn ladder_shape_lightest_first() {
         let ladder = strategy_ladder();
-        assert_eq!(ladder.len(), 14);
+        assert_eq!(ladder.len(), 19);
         assert_eq!(ladder[0].0, "tr-disorder-seqovl");
-        assert_eq!(ladder[13].0, "clean-sni-split");
+        assert_eq!(ladder[18].0, "clean-sni-split");
         assert_eq!(ladder[1].0, "tr-zapret-badseq");
+    }
+
+    #[test]
+    fn confirm_targets_rejects_when_secondary_host_fails() {
+        let targets = vec![
+            ProbeTarget {
+                host: "gateway.discord.gg",
+                ip: IpAddr::from([162, 159, 135, 232]),
+            },
+            ProbeTarget {
+                host: "cdn.discordapp.com",
+                ip: IpAddr::from([162, 159, 130, 233]),
+            },
+        ];
+        let (ok_fail, detail_fail) = confirm_targets_with(&targets, |target| {
+            if target.host == "gateway.discord.gg" {
+                ProbeDetail::ServerHello { ms: 20 }
+            } else {
+                ProbeDetail::Rst { ms: 3 }
+            }
+        });
+        assert!(!ok_fail);
+        assert!(detail_fail.contains("cdn.discordapp.com"));
+        assert!(detail_fail.contains("RST"));
+
+        let (ok_pass, detail_pass) =
+            confirm_targets_with(&targets, |_| ProbeDetail::ServerHello { ms: 15 });
+        assert!(ok_pass);
+        assert!(detail_pass.contains("gateway.discord.gg"));
+        assert!(detail_pass.contains("cdn.discordapp.com"));
+    }
+
+    #[test]
+    fn ladder_includes_new_dpi_strategies() {
+        let ladder = strategy_ladder();
+        let find = |want: &str| -> DpiProfile {
+            for (name, profile) in &ladder {
+                if *name == want {
+                    return profile.clone();
+                }
+            }
+            panic!("ladder missing {want}");
+        };
+        assert_eq!(
+            find("tr-multisplit-1-40").split_mode,
+            Some(SplitMode::MultiSplit(vec![1, 40]))
+        );
+        let fakeddisorder = find("tr-fakeddisorder-ttl3");
+        assert!(fakeddisorder.fake_in_middle);
+        assert!(fakeddisorder.reverse_order);
+        assert_eq!(find("tr-padded-fake-517").fake_padding, Some(517));
+        assert!(find("tr-badts-ttl3").badts);
+        let combo_md5 = find("tr-md5sig-ttl3-badseq");
+        assert!(combo_md5.md5sig);
+        assert_eq!(combo_md5.fake_ttl, Some(3));
+        assert_eq!(
+            combo_md5.fake_mode,
+            Some(FakeMode::WrongSeq { offset: -10000 })
+        );
     }
 
     #[test]

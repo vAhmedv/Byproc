@@ -79,7 +79,10 @@ pub fn network_filter(udp_fake_active: bool, dns_active: bool) -> String {
         );
     }
     if dns_active {
-        filter.push_str(" or (outbound and !impostor and udp and udp.DstPort == 53)");
+        // Never hijack loopback DNS (127.0.0.1 / ::1): local resolvers such as
+        // dnscrypt-proxy or AdGuard Home are already local/encrypted and
+        // WinDivert drops inbound-flipped loopback injections.
+        filter.push_str(" or (outbound and !impostor and !loopback and udp and udp.DstPort == 53)");
     }
     filter
 }
@@ -174,10 +177,16 @@ impl WindivertAddress {
 
     /// Prepare this address for injecting a crafted inbound response
     /// packet (DNS recovery): `NETWORK` layer, `NETWORK_PACKET` event,
-    /// outbound/impostor cleared.
+    /// sniffed/impostor cleared. Clears `outbound` for non-loopback packets;
+    /// preserves `outbound` on loopback (`WinDivert` requirement).
     pub fn for_inject_response(&mut self) {
-        // Clear Layer (bits 0-7), Event (bits 8-15), Outbound (17), Impostor (19).
-        self.layer_event_flags &= !0x0000_FFFFu32 & !(1 << 17) & !(1 << 19);
+        let is_loopback = self.layer_event_flags & (1 << 18) != 0;
+        // Clear Layer (0..7), Event (8..15), Sniffed (16), Impostor (19).
+        self.layer_event_flags &= !0x0001_FFFFu32 & !(1 << 19);
+        if !is_loopback {
+            // Clear Outbound (17) so Windows delivers as inbound response.
+            self.layer_event_flags &= !(1 << 17);
+        }
     }
 
     /// Mark IPv4 and TCP checksums as already computed so NDIS/NIC hardware
@@ -1296,6 +1305,31 @@ mod tests {
         assert!(!flagged.impostor());
         assert_ne!(flagged.layer_event_flags & (1 << 21), 0, "IPChecksum");
         assert_ne!(flagged.layer_event_flags & (1 << 22), 0, "TCPChecksum");
+    }
+
+    #[test]
+    fn dns_filter_excludes_loopback_and_for_inject_response_handles_loopback() {
+        let filter_off = network_filter(false, false);
+        assert!(!filter_off.contains("udp.DstPort == 53"));
+        let filter_on = network_filter(false, true);
+        assert!(filter_on.contains("!loopback and udp and udp.DstPort == 53"));
+
+        // Non-loopback outbound -> inbound, sniffed/impostor cleared.
+        let mut non_lb = WindivertAddress::zeroed();
+        non_lb.layer_event_flags = (1 << 16) | (1 << 17) | (1 << 19) | (1 << 20);
+        non_lb.for_inject_response();
+        assert!(!non_lb.outbound());
+        assert!(!non_lb.impostor());
+        assert!(non_lb.ipv6());
+        assert_eq!(non_lb.layer_event_flags & (1 << 16), 0);
+
+        // Loopback outbound -> stays outbound (WinDivert loopback rule).
+        let mut lb = WindivertAddress::zeroed();
+        lb.layer_event_flags = (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19);
+        lb.for_inject_response();
+        assert!(lb.outbound());
+        assert!(!lb.impostor());
+        assert_eq!(lb.layer_event_flags & (1 << 16), 0);
     }
 
     #[test]

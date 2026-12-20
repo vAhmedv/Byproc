@@ -3,7 +3,18 @@ name = "byproc-tray"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "byproc tray: unprivileged system-tray UI talking to the engine over a named pipe."
+description = "Byproc management window & optional tray UI talking to the silent ByprocService over a named pipe."
+
+[[bin]]
+name = "Byproc"
+path = "src/main.rs"
+
+[features]
+default = []
+# Embed `byproc-engine.exe`, `WinDivert.dll`, and `WinDivert64.sys` directly
+# inside `Byproc.exe` so users only need one standalone file (built via
+# `scripts/build-standalone.ps1`; binaries stay git-ignored).
+embedded-bundle = []
 
 [dependencies]
 byproc-core = { path = "../core" }
@@ -12,7 +23,19 @@ tracing-subscriber.workspace = true
 tray-icon.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

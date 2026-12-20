@@ -18,7 +18,7 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tracing::warn;
+use tracing::{info, warn};
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
     WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_NO_PROXY,
@@ -60,6 +60,13 @@ pub struct DnsJob {
 const DNS_PORT: u16 = 53;
 const CACHE_TTL: Duration = Duration::from_secs(120);
 const DOH_TIMEOUT_MS: i32 = 2500;
+
+/// DNS record type constants used for per-type `DoH` queries and cache keys.
+pub const QTYPE_A: u16 = 1;
+pub const QTYPE_AAAA: u16 = 28;
+
+/// Ordered encrypted `DoH` fallback providers (RFC 8484 POST `/dns-query`).
+pub const DOH_PROVIDERS: [&str; 4] = ["1.1.1.1", "9.9.9.9", "8.8.8.8", "1.0.0.1"];
 
 fn be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
     let hi = *bytes.get(offset)?;
@@ -224,26 +231,109 @@ pub fn system_resolve(name: &str) -> Vec<IpAddr> {
     }
 }
 
-/// Classify the live DNS path for `name` under `mode`.
-pub fn classify_dns(name: &str, mode: DnsMode) -> (DnsStatus, Vec<IpAddr>) {
+/// Result of a single `DoH` lookup including winning provider metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DohResult {
+    pub ips: Vec<IpAddr>,
+    pub provider: Option<&'static str>,
+    pub elapsed_ms: u64,
+}
+
+/// Detailed outcome of [`classify_dns_detail`] for diagnostics logging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsDiagnosis {
+    pub status: DnsStatus,
+    pub mode: DnsMode,
+    pub system_ips: Vec<IpAddr>,
+    pub doh_ips: Vec<IpAddr>,
+    pub provider: Option<&'static str>,
+    pub elapsed_ms: u64,
+}
+
+impl DnsDiagnosis {
+    /// Format a compact single-line diagnostic summary for `engine.log`.
+    pub fn format_log(&self, host: &str) -> String {
+        let provider = self.provider.unwrap_or("-");
+        let fmt_ips = |ips: &[IpAddr]| -> String {
+            if ips.is_empty() {
+                return "-".to_string();
+            }
+            ips.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        format!(
+            "DNS check: host={host} mode={:?} status={} provider={provider} elapsed={}ms system=[{}] doh=[{}]",
+            self.mode,
+            self.status.as_str(),
+            self.elapsed_ms,
+            fmt_ips(&self.system_ips),
+            fmt_ips(&self.doh_ips),
+        )
+    }
+}
+
+/// Classify the live DNS path for `name` under `mode` with full diagnostics.
+pub fn classify_dns_detail(name: &str, mode: DnsMode) -> DnsDiagnosis {
     match mode {
-        DnsMode::Off => (DnsStatus::Off, Vec::new()),
+        DnsMode::Off => DnsDiagnosis {
+            status: DnsStatus::Off,
+            mode,
+            system_ips: Vec::new(),
+            doh_ips: Vec::new(),
+            provider: None,
+            elapsed_ms: 0,
+        },
         DnsMode::ForceDoh => {
-            let doh = doh_resolve(name);
-            (DnsStatus::ForceDoh, doh)
+            let doh = doh_resolve_qtype(name, QTYPE_A);
+            DnsDiagnosis {
+                status: DnsStatus::ForceDoh,
+                mode,
+                system_ips: Vec::new(),
+                doh_ips: doh.ips,
+                provider: doh.provider,
+                elapsed_ms: doh.elapsed_ms,
+            }
         }
         DnsMode::Auto => {
-            let doh = doh_resolve(name);
-            if doh.is_empty() {
-                return (DnsStatus::Clean, doh);
+            let started = Instant::now();
+            let mut doh = doh_resolve_qtype(name, QTYPE_A);
+            if doh.ips.is_empty() {
+                doh = doh_resolve_qtype(name, QTYPE_AAAA);
+            }
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if doh.ips.is_empty() {
+                return DnsDiagnosis {
+                    status: DnsStatus::Clean,
+                    mode,
+                    system_ips: Vec::new(),
+                    doh_ips: Vec::new(),
+                    provider: None,
+                    elapsed_ms,
+                };
             }
             let system = system_resolve(name);
-            match classify_answers(&system, &doh) {
-                DnsClass::Clean => (DnsStatus::Clean, doh),
-                DnsClass::Hijacked => (DnsStatus::AutoDohActive, doh),
+            let status = match classify_answers(&system, &doh.ips) {
+                DnsClass::Clean => DnsStatus::Clean,
+                DnsClass::Hijacked => DnsStatus::AutoDohActive,
+            };
+            DnsDiagnosis {
+                status,
+                mode,
+                system_ips: system,
+                doh_ips: doh.ips,
+                provider: doh.provider,
+                elapsed_ms,
             }
         }
     }
+}
+
+/// Classify the live DNS path for `name` under `mode`.
+pub fn classify_dns(name: &str, mode: DnsMode) -> (DnsStatus, Vec<IpAddr>) {
+    let diag = classify_dns_detail(name, mode);
+    (diag.status, diag.doh_ips)
 }
 
 /// True when `packet` is an outbound UDP/53 DNS query we can answer.
@@ -311,33 +401,43 @@ fn pseudo_sum(src: IpAddr, dst: IpAddr, protocol: u8, transport_len: usize) -> u
     sum
 }
 
-/// Build a full DNS response payload (header + question + answers).
+fn filter_answers_for_qtype(answers: &[IpAddr], qtype: u16) -> Vec<IpAddr> {
+    match qtype {
+        QTYPE_A => answers.iter().copied().filter(IpAddr::is_ipv4).collect(),
+        QTYPE_AAAA => answers.iter().copied().filter(IpAddr::is_ipv6).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Build a full DNS response payload (header + question + qtype-matched answers).
 pub fn build_response_payload(query: &[u8], answers: &[IpAddr]) -> Option<Vec<u8>> {
     let id = be_u16(query, 0)?;
     let qd_end = skip_name(query, 12)?;
+    let qtype = be_u16(query, qd_end)?;
     let question_end = qd_end.checked_add(4)?;
     query.get(..question_end)?;
+    let filtered = filter_answers_for_qtype(answers, qtype);
     let mut payload = Vec::new();
     payload.extend(id.to_be_bytes());
     payload.extend(0x8180u16.to_be_bytes()); // QR=1 RD=1 RA=1, no error
     payload.extend(1u16.to_be_bytes());
-    let ancount = u16::try_from(answers.len().min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
+    let ancount = u16::try_from(filtered.len().min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
     payload.extend(ancount.to_be_bytes());
     payload.extend(0u16.to_be_bytes());
     payload.extend(0u16.to_be_bytes());
     payload.extend(&query[12..question_end]);
-    for ip in answers.iter().take(usize::from(ancount)) {
+    for ip in filtered.iter().take(usize::from(ancount)) {
         payload.extend([0xC0, 0x0C]); // name pointer to question
         match ip {
             IpAddr::V4(v4) => {
-                payload.extend(1u16.to_be_bytes());
+                payload.extend(QTYPE_A.to_be_bytes());
                 payload.extend(1u16.to_be_bytes());
                 payload.extend(60u32.to_be_bytes());
                 payload.extend(4u16.to_be_bytes());
                 payload.extend(v4.octets());
             }
             IpAddr::V6(v6) => {
-                payload.extend(28u16.to_be_bytes());
+                payload.extend(QTYPE_AAAA.to_be_bytes());
                 payload.extend(1u16.to_be_bytes());
                 payload.extend(60u32.to_be_bytes());
                 payload.extend(16u16.to_be_bytes());
@@ -423,10 +523,11 @@ impl IpOctets for IpAddr {
 // Resolver (cache + injectable DoH) and WinHTTP transport
 // ---------------------------------------------------------------------------
 
-type DohFn = Arc<dyn Fn(&str) -> Vec<IpAddr> + Send + Sync>;
+type DohFn = Arc<dyn Fn(&str, u16) -> Vec<IpAddr> + Send + Sync>;
+type DnsCache = HashMap<(String, u16), (Vec<IpAddr>, Instant)>;
 
 pub struct DnsResolver {
-    cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
+    cache: Mutex<DnsCache>,
     doh: DohFn,
 }
 
@@ -446,7 +547,7 @@ impl DnsResolver {
     pub fn new() -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
-            doh: Arc::new(doh_resolve),
+            doh: Arc::new(|name, qtype| doh_resolve_qtype(name, qtype).ips),
         }
     }
 
@@ -457,8 +558,12 @@ impl DnsResolver {
         }
     }
 
-    pub fn resolve(&self, name: &str) -> Vec<IpAddr> {
-        let key = name.trim_end_matches('.').to_lowercase();
+    /// Resolve a specific record type (`QTYPE_A` or `QTYPE_AAAA`), cached by `(name, qtype)`.
+    pub fn resolve_qtype(&self, name: &str, qtype: u16) -> Vec<IpAddr> {
+        if qtype != QTYPE_A && qtype != QTYPE_AAAA {
+            return Vec::new();
+        }
+        let key = (name.trim_end_matches('.').to_lowercase(), qtype);
         {
             let cache = match self.cache.lock() {
                 Ok(g) => g,
@@ -470,7 +575,7 @@ impl DnsResolver {
                 }
             }
         }
-        let ips = (self.doh)(&key);
+        let ips = filter_answers_for_qtype(&(self.doh)(&key.0, qtype), qtype);
         if !ips.is_empty() {
             let mut cache = match self.cache.lock() {
                 Ok(g) => g,
@@ -480,6 +585,11 @@ impl DnsResolver {
         }
         ips
     }
+
+    /// Resolve IPv4 (`A`) addresses for `name`.
+    pub fn resolve(&self, name: &str) -> Vec<IpAddr> {
+        self.resolve_qtype(name, QTYPE_A)
+    }
 }
 
 static QUERY_ID_COUNTER: AtomicU16 = AtomicU16::new(0x2A00);
@@ -488,26 +598,39 @@ fn next_query_id() -> u16 {
     QUERY_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Resolve via encrypted `DoH` (1.1.1.1, fallback 8.8.8.8) using `WinHTTP`.
-pub fn doh_resolve(name: &str) -> Vec<IpAddr> {
-    for server in ["1.1.1.1", "8.8.8.8"] {
-        let answers = doh_query_for_name(server, name);
-        if !answers.is_empty() {
-            return answers;
-        }
+/// Resolve a single `qtype` via encrypted `DoH` fallback list using `WinHTTP`.
+pub fn doh_resolve_qtype(name: &str, qtype: u16) -> DohResult {
+    let started = Instant::now();
+    if qtype != QTYPE_A && qtype != QTYPE_AAAA {
+        return DohResult {
+            ips: Vec::new(),
+            provider: None,
+            elapsed_ms: 0,
+        };
     }
-    Vec::new()
-}
-
-fn doh_query_for_name(server: &str, name: &str) -> Vec<IpAddr> {
-    let mut combined = Vec::new();
-    for qtype in [1u16, 28u16] {
+    for server in DOH_PROVIDERS {
         let wire = build_query(next_query_id(), name, qtype);
         if let Some(response) = doh_post(server, &wire) {
-            combined.extend(parse_answers(&response));
+            let answers = filter_answers_for_qtype(&parse_answers(&response), qtype);
+            if !answers.is_empty() {
+                return DohResult {
+                    ips: answers,
+                    provider: Some(server),
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                };
+            }
         }
     }
-    combined
+    DohResult {
+        ips: Vec::new(),
+        provider: None,
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    }
+}
+
+/// Resolve IPv4 (`A`) records via encrypted `DoH` (`1.1.1.1` -> `9.9.9.9` -> `8.8.8.8` -> `1.0.0.1`).
+pub fn doh_resolve(name: &str) -> Vec<IpAddr> {
+    doh_resolve_qtype(name, QTYPE_A).ips
 }
 
 struct WinHttpHandle(*mut c_void);
@@ -579,7 +702,8 @@ fn doh_post(server_ip: &str, wire: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let request = WinHttpHandle(request_raw);
-    let headers = wide_nul("Content-Type: application/dns-message\r\n");
+    let headers =
+        wide_nul("Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n");
     let wire_len = u32::try_from(wire.len()).unwrap_or(u32::MAX);
     // SAFETY: request live; headers NUL-terminated (length -1 = u32::MAX
     // semantics); wire buffer outlives the send call.
@@ -657,10 +781,16 @@ pub fn dns_worker_loop(
         let Some(payload) = udp_payload(&job.packet) else {
             continue;
         };
-        let Some((_id, name, _qtype)) = parse_question(payload) else {
+        let Some((_id, name, qtype)) = parse_question(payload) else {
+            let _ = send_packet(&dll, handle, &job.packet, &job.addr);
             continue;
         };
-        let answers = resolver.resolve(&name);
+        if qtype != QTYPE_A && qtype != QTYPE_AAAA {
+            // Only intercept A/AAAA; fail open for TXT/HTTPS/SRV/etc.
+            let _ = send_packet(&dll, handle, &job.packet, &job.addr);
+            continue;
+        }
+        let answers = resolver.resolve_qtype(&name, qtype);
         if answers.is_empty() {
             // Fail open: return the original query to the normal path.
             let _ = send_packet(&dll, handle, &job.packet, &job.addr);
@@ -672,7 +802,17 @@ pub fn dns_worker_loop(
         };
         let mut response_addr = job.addr;
         response_addr.for_inject_response();
-        if !send_packet(&dll, handle, &response_packet, &response_addr) {
+        if send_packet(&dll, handle, &response_packet, &response_addr) {
+            static LOGGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 5 {
+                info!(
+                    name = %name,
+                    qtype,
+                    answers = answers.len(),
+                    "DoH DNS response injected"
+                );
+            }
+        } else {
             warn!(name = %name, "failed to inject DNS response");
         }
     }
@@ -732,23 +872,128 @@ mod tests {
     }
 
     #[test]
-    fn resolver_caches_within_ttl() {
+    fn resolver_caches_within_ttl_per_qtype() {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
-        let resolver = DnsResolver::with_doh(Arc::new(move |_name: &str| {
+        let resolver = DnsResolver::with_doh(Arc::new(move |_name: &str, qtype: u16| {
             counter.fetch_add(1, AtomicOrdering::Relaxed);
-            vec![IpAddr::from([1, 1, 1, 1])]
+            match qtype {
+                QTYPE_A => vec![IpAddr::from([162, 159, 135, 232])],
+                QTYPE_AAAA => vec![IpAddr::from([0x2606, 0x4700, 0, 0, 0, 0, 0, 1])],
+                _ => Vec::new(),
+            }
         }));
-        let first = resolver.resolve("discord.com");
-        let second = resolver.resolve("discord.com");
-        assert_eq!(first, second);
+        let first_a = resolver.resolve("discord.com");
+        let second_a = resolver.resolve_qtype("DISCORD.COM.", QTYPE_A);
+        assert_eq!(first_a, second_a);
+        assert_eq!(first_a, vec![IpAddr::from([162, 159, 135, 232])]);
         assert_eq!(
             calls.load(AtomicOrdering::Relaxed),
             1,
-            "second resolve hits cache"
+            "second A resolve hits cache"
         );
-        let _other = resolver.resolve("example.com");
+        let first_aaaa = resolver.resolve_qtype("discord.com", QTYPE_AAAA);
+        assert_eq!(
+            first_aaaa,
+            vec![IpAddr::from([0x2606, 0x4700, 0, 0, 0, 0, 0, 1])]
+        );
+        assert_eq!(
+            calls.load(AtomicOrdering::Relaxed),
+            2,
+            "AAAA uses a separate cache entry from A"
+        );
+        let second_aaaa = resolver.resolve_qtype("discord.com", QTYPE_AAAA);
+        assert_eq!(first_aaaa, second_aaaa);
         assert_eq!(calls.load(AtomicOrdering::Relaxed), 2);
+        let _other = resolver.resolve("example.com");
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 3);
+        // Unsupported qtype skips DoH completely.
+        assert!(resolver.resolve_qtype("discord.com", 16).is_empty());
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 3);
+    }
+
+    #[test]
+    fn build_response_filters_by_question_qtype() {
+        let v4 = IpAddr::from([162, 159, 135, 232]);
+        let v6 = IpAddr::from([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111]);
+        let mixed = [v4, v6];
+
+        let query_a = build_query(0x1010, "discord.com", QTYPE_A);
+        let resp_a = build_response_payload(&query_a, &mixed).expect("A response builds");
+        assert_eq!(parse_answers(&resp_a), vec![v4]);
+
+        let query_aaaa = build_query(0x2020, "discord.com", QTYPE_AAAA);
+        let resp_aaaa = build_response_payload(&query_aaaa, &mixed).expect("AAAA response builds");
+        assert_eq!(parse_answers(&resp_aaaa), vec![v6]);
+
+        let query_txt = build_query(0x3030, "discord.com", 16);
+        let resp_txt = build_response_payload(&query_txt, &mixed).expect("TXT response builds");
+        assert!(parse_answers(&resp_txt).is_empty());
+    }
+
+    #[test]
+    fn simulated_poisoned_dns_end_to_end_recovery() {
+        let poisoned = [IpAddr::from([195, 175, 254, 2])];
+        let clean_v4 = IpAddr::from([162, 159, 135, 232]);
+        let clean_v6 = IpAddr::from([0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1]);
+        assert_eq!(classify_answers(&poisoned, &[clean_v4]), DnsClass::Hijacked);
+
+        let resolver = DnsResolver::with_doh(Arc::new(move |_name: &str, qtype: u16| {
+            if qtype == QTYPE_A {
+                vec![clean_v4, clean_v6]
+            } else {
+                vec![clean_v6]
+            }
+        }));
+
+        let query_payload = build_query(0x4242, "discord.com", QTYPE_A);
+        let mut packet = vec![
+            0x45, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 64, 17, 0, 0, 192, 168, 1, 10, 195,
+            175, 39, 39,
+        ];
+        packet.extend(55555u16.to_be_bytes());
+        packet.extend(53u16.to_be_bytes());
+        packet.extend(
+            u16::try_from(8 + query_payload.len())
+                .expect("len fits")
+                .to_be_bytes(),
+        );
+        packet.extend([0, 0]);
+        packet.extend(&query_payload);
+        let total = u16::try_from(packet.len()).expect("fits");
+        packet[2..4].copy_from_slice(&total.to_be_bytes());
+
+        let answers = resolver.resolve_qtype("discord.com", QTYPE_A);
+        assert_eq!(answers, vec![clean_v4]);
+        let resp_pkt = build_response_packet(&packet, &answers).expect("crafted response");
+        let resp_payload = udp_payload(&resp_pkt).expect("udp payload");
+        let (id, name, qtype) = parse_question(resp_payload).expect("question");
+        assert_eq!((id, name.as_str(), qtype), (0x4242, "discord.com", QTYPE_A));
+        assert_eq!(parse_answers(resp_payload), vec![clean_v4]);
+    }
+
+    #[test]
+    fn doh_providers_include_quad9_and_cloudflare_secondary() {
+        assert_eq!(DOH_PROVIDERS, ["1.1.1.1", "9.9.9.9", "8.8.8.8", "1.0.0.1"]);
+    }
+
+    #[test]
+    fn dns_diagnosis_formats_clean_log_line() {
+        let diag = DnsDiagnosis {
+            status: DnsStatus::AutoDohActive,
+            mode: DnsMode::Auto,
+            system_ips: vec![IpAddr::from([195, 175, 254, 2])],
+            doh_ips: vec![IpAddr::from([162, 159, 135, 232])],
+            provider: Some("9.9.9.9"),
+            elapsed_ms: 87,
+        };
+        let line = diag.format_log("discord.com");
+        assert!(line.contains("host=discord.com"));
+        assert!(line.contains("status=auto_doh_active"));
+        assert!(line.contains("provider=9.9.9.9"));
+        assert!(line.contains("elapsed=87ms"));
+        assert!(line.contains("195.175.254.2"));
+        assert!(line.contains("162.159.135.232"));
     }
 
     #[test]
@@ -783,5 +1028,12 @@ mod tests {
         let (id, name, _) = parse_question(payload).expect("question preserved");
         assert_eq!(id, 0x77);
         assert_eq!(name, "discord.com");
+        // Verify IPv4 header checksum and UDP checksum both fold to 0xFFFF.
+        let ip_sum = sum_words(&response[..20]);
+        assert_eq!(fold_checksum(ip_sum), 0, "valid IPv4 header checksum");
+        let udp_len = response.len() - 20;
+        let mut udp_sum = pseudo_sum(key.local_ip, key.remote_ip, 17, udp_len);
+        udp_sum += sum_words(&response[20..]);
+        assert_eq!(fold_checksum(udp_sum), 0, "valid UDP checksum");
     }
 }

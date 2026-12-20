@@ -47,6 +47,9 @@ const PROTO_UDP: u8 = 17;
 const TLS_RECORD_HANDSHAKE: u8 = 0x16;
 const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 const EXT_SERVER_NAME: u16 = 0x0000;
+const EXT_PADDING: u16 = 0x0015;
+const MAX_PADDED_CLIENT_HELLO: usize = 1400;
+const BADTS_SHIFT: u32 = 600_000;
 const QUIC_LONG_HEADER_MASK: u8 = 0xC0;
 const QUIC_INITIAL_MIN_LEN: usize = 1200;
 
@@ -580,6 +583,8 @@ struct ResolvedFake {
     seq_offset: i32,
     corrupt_checksum: bool,
     md5sig: bool,
+    badts: bool,
+    fake_padding: Option<usize>,
 }
 
 fn resolve_fake(profile: &DpiProfile, server_distance: Option<u8>) -> Option<ResolvedFake> {
@@ -598,43 +603,50 @@ fn resolve_fake(profile: &DpiProfile, server_distance: Option<u8>) -> Option<Res
             seq_offset: 0,
             corrupt_checksum: profile.wrong_checksum,
             md5sig: profile.md5sig,
+            badts: profile.badts,
+            fake_padding: profile.fake_padding,
         }),
         Some(FakeMode::FixedTtl(ttl)) => Some(ResolvedFake {
             ttl: Some(*ttl),
             seq_offset: 0,
             corrupt_checksum: profile.wrong_checksum,
             md5sig: profile.md5sig,
+            badts: profile.badts,
+            fake_padding: profile.fake_padding,
         }),
         Some(FakeMode::WrongSeq { offset }) => Some(ResolvedFake {
             ttl: profile.fake_ttl,
             seq_offset: *offset,
             corrupt_checksum: profile.wrong_checksum,
             md5sig: profile.md5sig,
+            badts: profile.badts,
+            fake_padding: profile.fake_padding,
         }),
         Some(FakeMode::WrongChecksum) => Some(ResolvedFake {
             ttl: profile.fake_ttl,
             seq_offset: 0,
             corrupt_checksum: true,
             md5sig: profile.md5sig,
+            badts: profile.badts,
+            fake_padding: profile.fake_padding,
         }),
         None if profile.fake_enabled() => Some(ResolvedFake {
             ttl: profile.fake_ttl,
             seq_offset: 0,
             corrupt_checksum: profile.wrong_checksum,
             md5sig: profile.md5sig,
+            badts: profile.badts,
+            fake_padding: profile.fake_padding,
         }),
         None => None,
     }
 }
 
-/// Build a valid TLS 1.2 `ClientHello` record payload for `sni`.
-///
-/// Advertises standard ECDHE cipher suites plus `supported_groups`,
-/// `ec_point_formats`, and `signature_algorithms` so real servers (Cloudflare,
-/// Discord, Google, etc.) reply with a genuine TLS `ServerHello` instead of
-/// `handshake_failure` (alert 40). Used both by Auto-Tune probes and by
-/// benign decoy fakes (with a harmless hostname, never the target SNI).
-pub fn build_client_hello_payload(sni: &str) -> Vec<u8> {
+/// Build a valid TLS 1.2 `ClientHello` record payload for `sni`, optionally
+/// extended to `target_len` bytes using the RFC 7685 `padding` extension
+/// (`0x0015`). Target size is capped at [`MAX_PADDED_CLIENT_HELLO`] so single
+/// packets stay under typical Ethernet MTU.
+pub fn build_client_hello_payload_padded(sni: &str, target_len: Option<usize>) -> Vec<u8> {
     let u16be = |v: usize| -> [u8; 2] { u16::try_from(v).unwrap_or(u16::MAX).to_be_bytes() };
     let name = sni.as_bytes();
     let mut sni_data = Vec::with_capacity(5 + name.len());
@@ -672,6 +684,19 @@ pub fn build_client_hello_payload(sni: &str) -> Vec<u8> {
         0x00, 0x9C, // TLS_RSA_WITH_AES_128_GCM_SHA256
     ];
 
+    if let Some(target) = target_len {
+        let clamped_target = target.min(MAX_PADDED_CLIENT_HELLO);
+        // record header (5) + handshake header (4) + ver (2) + random (32) +
+        // sid_len (1) + ciphers_len (2) + ciphers + comp_len (1) + comp (1) +
+        // ext_len (2) + extensions
+        let base_len = 5 + 4 + 2 + 32 + 1 + 2 + ciphers.len() + 2 + 2 + extensions.len();
+        if let Some(pad_len) = clamped_target.checked_sub(base_len + 4) {
+            extensions.extend(EXT_PADDING.to_be_bytes());
+            extensions.extend(u16be(pad_len));
+            extensions.resize(extensions.len() + pad_len, 0);
+        }
+    }
+
     let mut body = Vec::with_capacity(64 + extensions.len());
     body.extend([0x03, 0x03]); // TLS 1.2
     for i in 1u8..=32u8 {
@@ -696,6 +721,17 @@ pub fn build_client_hello_payload(sni: &str) -> Vec<u8> {
     payload.push(u8::try_from(hs_len & 0xFF).unwrap_or(0xFF));
     payload.extend(body);
     payload
+}
+
+/// Build a valid TLS 1.2 `ClientHello` record payload for `sni`.
+///
+/// Advertises standard ECDHE cipher suites plus `supported_groups`,
+/// `ec_point_formats`, and `signature_algorithms` so real servers (Cloudflare,
+/// Discord, Google, etc.) reply with a genuine TLS `ServerHello` instead of
+/// `handshake_failure` (alert 40). Used both by Auto-Tune probes and by
+/// benign decoy fakes (with a harmless hostname, never the target SNI).
+pub fn build_client_hello_payload(sni: &str) -> Vec<u8> {
+    build_client_hello_payload_padded(sni, None)
 }
 
 /// Build a decoy UDP datagram (same headers, 16 zero payload bytes) with
@@ -749,6 +785,39 @@ fn md5sig_option(seq: u32, ack: u32) -> [u8; 20] {
     option
 }
 
+/// Shift TCP Timestamp option (`kind 8`, `len 10`) `TSval` backward by
+/// [`BADTS_SHIFT`] so strict stacks drop the decoy while DPI parsers accept it.
+/// Safely no-ops when no Timestamp option is present.
+fn apply_badts(fake: &mut [u8], tcp_offset: usize, tcp_header_len: usize) {
+    let mut pos = tcp_offset + 20;
+    let opt_end = (tcp_offset + tcp_header_len).min(fake.len());
+    while pos < opt_end {
+        let kind = fake[pos];
+        if kind == 0 {
+            break; // EOL
+        }
+        if kind == 1 {
+            pos += 1; // NOP
+            continue;
+        }
+        let Some(&len_byte) = fake.get(pos + 1) else {
+            break;
+        };
+        let opt_len = usize::from(len_byte);
+        if opt_len < 2 || pos + opt_len > opt_end {
+            break;
+        }
+        if kind == 8 && opt_len == 10 {
+            if let Some(ts_val) = be_u32(fake, pos + 2) {
+                let shifted = ts_val.wrapping_sub(BADTS_SHIFT);
+                fake[pos + 2..pos + 6].copy_from_slice(&shifted.to_be_bytes());
+            }
+            break;
+        }
+        pos += opt_len;
+    }
+}
+
 /// Benign decoy: real first-segment headers + a harmless `www.example.com`
 /// `ClientHello` (never the real target `SNI`), with resolved fake spoofing.
 fn build_benign_fake(
@@ -760,10 +829,16 @@ fn build_benign_fake(
     let tcp_offset = ip.header_len;
     let payload_start = tcp_offset + tcp.header_len;
     let mut fake = first_segment[..payload_start].to_vec();
-    fake.extend(build_client_hello_payload("www.example.com"));
+    fake.extend(build_client_hello_payload_padded(
+        "www.example.com",
+        spec.fake_padding,
+    ));
     let seq = be_u32(&fake, tcp_offset + 4)?;
     let shifted = seq.wrapping_add(spec.seq_offset.cast_unsigned());
     fake[tcp_offset + 4..tcp_offset + 8].copy_from_slice(&shifted.to_be_bytes());
+    if spec.badts {
+        apply_badts(&mut fake, tcp_offset, tcp.header_len);
+    }
     if spec.md5sig && tcp.header_len + 20 <= 60 {
         // TCP MD5 option (kind 19, len 18) + 2 NOP pad = 20 bytes; grows the
         // header by 5 words. Skipped when options would overflow 60 bytes.
@@ -848,12 +923,12 @@ fn split_tcp(
         segments.push(seg);
     }
 
-    let mut out: Vec<OutPacket> = Vec::new();
+    let mut fakes: Vec<OutPacket> = Vec::new();
     if let Some(spec) = resolve_fake(profile, server_distance) {
         if let Some(fake) = build_benign_fake(&segments[0], ip, tcp, spec) {
             let repeats = usize::from(profile.fake_repeats.max(1));
             for _ in 0..repeats {
-                out.push(OutPacket {
+                fakes.push(OutPacket {
                     bytes: fake.clone(),
                     skip_checksum_recalc: spec.corrupt_checksum,
                 });
@@ -863,10 +938,21 @@ fn split_tcp(
     if profile.reverse_order {
         segments.reverse();
     }
-    out.extend(segments.into_iter().map(|bytes| OutPacket {
+    let mut real_out = segments.into_iter().map(|bytes| OutPacket {
         bytes,
         skip_checksum_recalc: false,
-    }));
+    });
+    let mut out: Vec<OutPacket> = Vec::new();
+    if profile.fake_in_middle && !fakes.is_empty() && real_out.len() >= 2 {
+        if let Some(first) = real_out.next() {
+            out.push(first);
+        }
+        out.extend(fakes);
+        out.extend(real_out);
+    } else {
+        out.extend(fakes);
+        out.extend(real_out);
+    }
     Some(out)
 }
 
@@ -1375,6 +1461,123 @@ mod tests {
         let ip = parse_ip(&out[0].bytes).expect("fake parses");
         let fake_seq = be_u32(&out[0].bytes, ip.header_len + 4).expect("seq");
         assert_eq!(fake_seq, 1000u32.wrapping_sub(10000));
+    }
+
+    #[test]
+    fn padded_benign_fake_hits_target_size_and_valid_tls12() {
+        let packet = tcp_packet_with_payload(&client_hello_payload("discord.com"), false);
+        let mut profile = test_profile();
+        profile.fake_mode = Some(FakeMode::FixedTtl(3));
+        profile.fake_padding = Some(517);
+        let PacketAction::Send(out) = process_packet(&packet, &profile) else {
+            panic!("expected Send");
+        };
+        assert_eq!(out.len(), 3);
+        let fake_payload = payload_of(&out[0].bytes);
+        assert_eq!(fake_payload.len(), 517, "padded fake matches 517 B target");
+        let rec_len = usize::from(be_u16(fake_payload, 3).expect("record len"));
+        assert_eq!(rec_len + 5, fake_payload.len(), "TLS record length valid");
+        let (start, end) = find_sni_span(fake_payload).expect("SNI present");
+        assert_eq!(&fake_payload[start..end], b"www.example.com");
+        assert!(transport_checksum_valid(&out[0].bytes));
+        // Real segments stay unpadded.
+        let real_len = payload_of(&out[1].bytes).len() + payload_of(&out[2].bytes).len();
+        assert_eq!(real_len, payload_of(&packet).len());
+    }
+
+    #[test]
+    fn badts_shifts_tcp_timestamp_option_and_noops_when_absent() {
+        // Packet without TS option: badts enables fake and leaves 20-byte header intact.
+        let plain = tcp_packet_with_payload(&client_hello_payload("discord.com"), false);
+        let mut profile = test_profile();
+        profile.badts = true;
+        let PacketAction::Send(out_plain) = process_packet(&plain, &profile) else {
+            panic!("expected Send");
+        };
+        assert_eq!(out_plain.len(), 3);
+        let ip_plain = parse_ip(&out_plain[0].bytes).expect("parses");
+        let tcp_plain = parse_tcp(&out_plain[0].bytes, &ip_plain).expect("tcp");
+        assert_eq!(tcp_plain.header_len, 20);
+        assert!(transport_checksum_valid(&out_plain[0].bytes));
+
+        // Build packet with NOP, NOP, TS (kind 8, len 10, TSval=1_000_000, TSecr=50).
+        let payload = client_hello_payload("discord.com");
+        let mut with_ts = Vec::new();
+        with_ts.push(0x45);
+        with_ts.push(0);
+        let total = u16::try_from(20 + 32 + payload.len()).expect("fits");
+        with_ts.extend(total.to_be_bytes());
+        with_ts.extend([0x12, 0x34, 0x40, 0x00, 64, 6, 0, 0]);
+        with_ts.extend(Ipv4Addr::new(192, 168, 1, 10).octets());
+        with_ts.extend(Ipv4Addr::new(93, 184, 216, 34).octets());
+        with_ts.extend(12345u16.to_be_bytes());
+        with_ts.extend(443u16.to_be_bytes());
+        with_ts.extend(1000u32.to_be_bytes());
+        with_ts.extend(0u32.to_be_bytes());
+        with_ts.push(0x80); // data offset 8 words (32 bytes)
+        with_ts.push(0x18);
+        with_ts.extend(64240u16.to_be_bytes());
+        with_ts.extend([0, 0, 0, 0]);
+        with_ts.extend([1, 1, 8, 10]); // NOP, NOP, TS kind 8 len 10
+        with_ts.extend(1_000_000u32.to_be_bytes()); // TSval
+        with_ts.extend(50u32.to_be_bytes()); // TSecr
+        with_ts.extend(&payload);
+        let ip = parse_ip(&with_ts).expect("parses");
+        fix_checksums(&mut with_ts, &ip);
+
+        let PacketAction::Send(out_ts) = process_packet(&with_ts, &profile) else {
+            panic!("expected Send");
+        };
+        assert_eq!(out_ts.len(), 3);
+        let fake_ts = be_u32(&out_ts[0].bytes, 20 + 20 + 4).expect("fake TSval");
+        assert_eq!(fake_ts, 400_000, "TSval shifted back by 600_000");
+        assert!(transport_checksum_valid(&out_ts[0].bytes));
+        // Real segments preserve the original TSval.
+        let real_ts = be_u32(&out_ts[1].bytes, 20 + 20 + 4).expect("real TSval");
+        assert_eq!(real_ts, 1_000_000);
+    }
+
+    #[test]
+    fn fake_in_middle_places_decoy_between_segments() {
+        let packet = tcp_packet_with_payload(&client_hello_payload("discord.com"), false);
+        let mut profile = test_profile();
+        profile.split_mode = Some(SplitMode::PayloadOffset(2));
+        profile.fake_mode = Some(FakeMode::FixedTtl(3));
+        profile.fake_in_middle = true;
+        let PacketAction::Send(out) = process_packet(&packet, &profile) else {
+            panic!("expected Send");
+        };
+        assert_eq!(out.len(), 3, "seg1 + fake + seg2");
+        assert_eq!(payload_of(&out[0].bytes).len(), 2, "first real segment");
+        let fake_payload = payload_of(&out[1].bytes);
+        let (s, e) = find_sni_span(fake_payload).expect("middle packet is decoy");
+        assert_eq!(&fake_payload[s..e], b"www.example.com");
+        assert_eq!(
+            payload_of(&out[2].bytes).len(),
+            payload_of(&packet).len() - 2
+        );
+    }
+
+    #[test]
+    fn fake_in_middle_with_reverse_order_fakeddisorder() {
+        let packet = tcp_packet_with_payload(&client_hello_payload("discord.com"), false);
+        let mut profile = test_profile();
+        profile.split_mode = Some(SplitMode::PayloadOffset(2));
+        profile.reverse_order = true;
+        profile.fake_mode = Some(FakeMode::FixedTtl(4));
+        profile.fake_in_middle = true;
+        let PacketAction::Send(out) = process_packet(&packet, &profile) else {
+            panic!("expected Send");
+        };
+        assert_eq!(out.len(), 3, "seg2 + fake + seg1");
+        assert_eq!(
+            payload_of(&out[0].bytes).len(),
+            payload_of(&packet).len() - 2,
+            "second segment emitted first"
+        );
+        let (s, e) = find_sni_span(payload_of(&out[1].bytes)).expect("middle packet is decoy");
+        assert_eq!(&payload_of(&out[1].bytes)[s..e], b"www.example.com");
+        assert_eq!(payload_of(&out[2].bytes).len(), 2, "first segment last");
     }
 
     #[test]

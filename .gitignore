@@ -1,5 +1,6 @@
-# Rust build output
+# Rust build output & local portable package
 /target
+/dist
 **/*.rs.bk
 
 # WinDivert redistributables: NEVER commit. Fetch with scripts/fetch-windivert.ps1

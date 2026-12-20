@@ -282,6 +282,19 @@ pub struct DpiProfile {
     /// to `fake_mode`; also enables the fake on its own.
     #[serde(default)]
     pub md5sig: bool,
+    /// Target TLS record byte size for the benign decoy `ClientHello` via
+    /// TLS `padding` extension (`0x0015`), e.g. `Some(517)` to match standard
+    /// browser/`GoodbyeDPI` fake payload sizes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fake_padding: Option<usize>,
+    /// Shift the TCP Timestamp option (`kind 8`, `TSval`) backward on decoy
+    /// fake segments when the original packet carries a TS option.
+    #[serde(default)]
+    pub badts: bool,
+    /// Inject decoy fake segment(s) between the split segments rather than
+    /// before them (zapret `fakedsplit`/`fakeddisorder` placement).
+    #[serde(default)]
+    pub fake_in_middle: bool,
     /// Explicit fake strategy (Phase 3). `None` = legacy ttl/checksum combo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fake_mode: Option<FakeMode>,
@@ -315,9 +328,13 @@ impl DpiProfile {
         }
     }
 
-    /// Whether a decoy fake segment should precede the real segments.
+    /// Whether a decoy fake segment should be emitted with the real segments.
     pub fn fake_enabled(&self) -> bool {
-        self.fake_mode.is_some() || self.fake_ttl.is_some() || self.wrong_checksum || self.md5sig
+        self.fake_mode.is_some()
+            || self.fake_ttl.is_some()
+            || self.wrong_checksum
+            || self.md5sig
+            || self.badts
     }
 }
 
@@ -332,6 +349,9 @@ impl Default for DpiProfile {
             fake_ttl: None,
             wrong_checksum: false,
             md5sig: false,
+            fake_padding: None,
+            badts: false,
+            fake_in_middle: false,
             fake_mode: None,
             fake_repeats: default_one_u8(),
             reverse_order: false,
@@ -439,6 +459,9 @@ mode = { type = "wireguard", config = { config_path = 'C:\ProgramData\byproc\wg0
                 fake_ttl: Some(3),
                 wrong_checksum: false,
                 md5sig: false,
+                fake_padding: None,
+                badts: false,
+                fake_in_middle: false,
                 fake_mode: None,
                 fake_repeats: 1,
                 reverse_order: true, // legacy `out_of_order` alias in TOML above
@@ -496,6 +519,9 @@ mode = { type = "dpi_bypass", config = {} }
                 fake_ttl: None,
                 wrong_checksum: false,
                 md5sig: false,
+                fake_padding: None,
+                badts: false,
+                fake_in_middle: false,
                 fake_mode: None,
                 fake_repeats: 1,
                 reverse_order: false,
@@ -623,6 +649,29 @@ mode = { type = "dpi_bypass", config = { fake_ttl = 3, md5sig = true, quic_polic
         };
         assert!(profile.md5sig);
         assert_eq!(profile.fake_ttl, Some(3));
+        assert!(profile.fake_enabled());
+        let serialized = cfg.to_toml_string().expect("serialize");
+        let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse");
+        assert_eq!(cfg, reparsed);
+    }
+
+    #[test]
+    fn padding_badts_and_fake_in_middle_parse_and_roundtrip() {
+        let toml = r#"
+[[rules]]
+id = "discord"
+name = "Discord"
+match_criteria = { type = "exact_name", exe_name = "Discord.exe" }
+mode = { type = "dpi_bypass", config = { fake_ttl = 3, fake_padding = 517, badts = true, fake_in_middle = true, reverse_order = true } }
+"#;
+        let cfg = AppConfig::from_toml_str(toml).expect("new DPI TOML must parse");
+        let RouteMode::DpiBypass(profile) = &cfg.rules[0].mode else {
+            panic!("expected dpi_bypass");
+        };
+        assert_eq!(profile.fake_padding, Some(517));
+        assert!(profile.badts);
+        assert!(profile.fake_in_middle);
+        assert!(profile.reverse_order);
         assert!(profile.fake_enabled());
         let serialized = cfg.to_toml_string().expect("serialize");
         let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse");

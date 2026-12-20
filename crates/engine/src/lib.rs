@@ -6,6 +6,7 @@
 pub mod autotune;
 pub mod backend;
 pub mod capture;
+pub mod diag;
 pub mod dns;
 pub mod pipe_server;
 pub mod runtime;

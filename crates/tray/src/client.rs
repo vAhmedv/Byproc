@@ -49,6 +49,7 @@ impl EngineClient {
         Self::new(ENGINE_PIPE_NAME)
     }
 
+    #[cfg(test)]
     pub fn state(&self) -> ClientState {
         self.state
     }
@@ -57,7 +58,15 @@ impl EngineClient {
         self.state == ClientState::Connected
     }
 
+    /// Advance reconnect backoff (500ms doubling to 5s) after a failed attempt.
+    pub fn next_backoff(&mut self) -> Duration {
+        let wait = Duration::from_millis(self.backoff_ms);
+        self.backoff_ms = (self.backoff_ms * 2).min(BACKOFF_MAX_MS);
+        wait
+    }
+
     /// Current reconnect backoff (diagnostics/tests).
+    #[expect(dead_code, reason = "used by diagnostics and future tests")]
     pub fn backoff_ms(&self) -> u64 {
         self.backoff_ms
     }
@@ -116,6 +125,7 @@ impl EngineClient {
 
     /// Block until connected, sleeping with exponential backoff
     /// (500 ms doubling to a 5 s cap) between attempts. Poll-thread only.
+    #[expect(dead_code, reason = "kept for blocking callers and tests")]
     pub fn connect_with_backoff(&mut self) -> bool {
         loop {
             if self.connect_once(Duration::from_millis(300)) {
