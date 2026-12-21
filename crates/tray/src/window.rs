@@ -527,7 +527,9 @@ fn render(ctx: &AppContext) {
 
     let installed = snapshot.service.is_installed();
     let running = snapshot.service.is_running();
-    let install_label = if !installed || snapshot.service_path_mismatch() {
+    let install_label = if snapshot.update_available() {
+        "Hizmeti Güncelle"
+    } else if !installed || snapshot.service_path_mismatch() {
         "Hizmet Olarak Kur"
     } else if !running {
         "Hizmeti Başlat"
@@ -694,7 +696,7 @@ fn spawn_service_op(ctx: &'static AppContext, arg: &'static str, ok_msg: &'stati
 fn show_msg(ctx: &AppContext, text: &str) {
     let hwnd = lock_ui(ctx).hwnd;
     let body = wide_nul(text);
-    let title = wide_nul("Byproc");
+    let title = wide_nul(&format!("Byproc v{}", env!("CARGO_PKG_VERSION")));
     let flags = MB_OK | MB_ICONERROR;
     // SAFETY: valid modal dialog with NUL-terminated strings.
     unsafe {
@@ -705,7 +707,7 @@ fn show_msg(ctx: &AppContext, text: &str) {
 fn show_info(ctx: &AppContext, text: &str) {
     let hwnd = lock_ui(ctx).hwnd;
     let body = wide_nul(text);
-    let title = wide_nul("Byproc");
+    let title = wide_nul(&format!("Byproc v{}", env!("CARGO_PKG_VERSION")));
     let flags = MB_OK | MB_ICONINFORMATION;
     // SAFETY: valid modal dialog with NUL-terminated strings.
     unsafe {
@@ -884,27 +886,36 @@ fn copy_support_report(ctx: &AppContext) {
     }
 }
 
+fn handle_install_click(ctx: &'static AppContext) {
+    let (installed, running, mismatch, updating) = {
+        let s = lock_state(&ctx.state);
+        (
+            s.service.is_installed(),
+            s.service.is_running(),
+            s.service_path_mismatch(),
+            s.update_available(),
+        )
+    };
+    if installed && !running && !mismatch && !updating {
+        spawn_service_op(ctx, "--start-service", "Hizmet başlatıldı.");
+    } else if updating {
+        spawn_service_op(
+            ctx,
+            "--install-service",
+            "ByprocService yeni sürüme güncellendi ve başlatıldı.",
+        );
+    } else {
+        spawn_service_op(
+            ctx,
+            "--install-service",
+            "ByprocService kuruldu ve sessizce çalışmaya başladı.",
+        );
+    }
+}
+
 fn handle_command(ctx: &'static AppContext, id: i32, notify_code: u16) {
     match id {
-        ID_BTN_INSTALL => {
-            let (installed, running, mismatch) = {
-                let s = lock_state(&ctx.state);
-                (
-                    s.service.is_installed(),
-                    s.service.is_running(),
-                    s.service_path_mismatch(),
-                )
-            };
-            if installed && !running && !mismatch {
-                spawn_service_op(ctx, "--start-service", "Hizmet başlatıldı.");
-            } else {
-                spawn_service_op(
-                    ctx,
-                    "--install-service",
-                    "ByprocService kuruldu ve sessizce çalışmaya başladı.",
-                );
-            }
-        }
+        ID_BTN_INSTALL => handle_install_click(ctx),
         ID_BTN_UNINSTALL => {
             let hwnd = lock_ui(ctx).hwnd;
             let body = wide_nul(
@@ -1485,7 +1496,7 @@ pub fn run_window(
     // SAFETY: query screen height.
     let sy = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let (win_w, win_h) = (580, 650);
-    let title = wide_nul("Byproc");
+    let title = wide_nul(&format!("Byproc v{}", env!("CARGO_PKG_VERSION")));
     // SAFETY: registered class, valid instance, NUL-terminated strings.
     let hwnd = unsafe {
         CreateWindowExW(

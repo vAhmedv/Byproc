@@ -119,6 +119,9 @@ pub enum Response {
         active_rules_count: usize,
         uptime_secs: u64,
         version: String,
+        /// Engine binary semver (e.g. `"0.2.2"`); empty for pre-v0.2.2 services.
+        #[serde(default)]
+        engine_version: String,
     },
     Rules {
         config: AppConfig,
@@ -231,6 +234,7 @@ mod tests {
                 active_rules_count: 2,
                 uptime_secs: 42,
                 version: PROTOCOL_VERSION.to_string(),
+                engine_version: "0.2.2".to_string(),
             },
             Response::Rules {
                 config: sample_config(),

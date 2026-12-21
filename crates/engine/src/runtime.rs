@@ -6,7 +6,7 @@
 //! lives in [`EngineState::handle_request`] so it is unit-testable without
 //! sockets.
 
-use crate::autotune::{AutoTuneEvent, NetworkWatcher, ProfileCache};
+use crate::autotune::{AutoHealState, AutoTuneEvent, NetworkWatcher, ProfileCache};
 use crate::capture::{CaptureLayer, MockPacketCapture, PacketCapture};
 use crate::diag::DiagLog;
 use crate::dns::{self, DnsResolver, DnsStatus};
@@ -348,6 +348,7 @@ pub struct EngineState {
     shutdown_tx: Sender<()>,
     dns_resolver: Arc<DnsResolver>,
     dns_status: Mutex<DnsStatus>,
+    known_clean_dns_ips: Mutex<Vec<std::net::IpAddr>>,
     active_profile_name: Mutex<String>,
     last_diagnosis: Mutex<String>,
     network_cache: ProfileCache,
@@ -408,6 +409,7 @@ impl EngineState {
             shutdown_tx,
             dns_resolver: Arc::new(DnsResolver::new()),
             dns_status: Mutex::new(dns_status),
+            known_clean_dns_ips: Mutex::new(Vec::new()),
             active_profile_name: Mutex::new(active_profile_name),
             last_diagnosis: Mutex::new(String::new()),
             network_cache: ProfileCache::new(cache_path),
@@ -785,6 +787,105 @@ impl EngineState {
         }
     }
 
+    /// Store the latest verified clean `DoH` IPs for mid-session DNS drift checks.
+    pub fn set_known_clean_dns_ips(&self, ips: Vec<std::net::IpAddr>) {
+        let mut slot = match self.known_clean_dns_ips.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *slot = ips;
+    }
+
+    /// One low-overhead Auto-Heal check: catches mid-session DNS poisoning and
+    /// consecutive DPI profile failures without touching any unlisted app/game.
+    pub fn run_autoheal_tick(&self, heal: &mut AutoHealState) {
+        if !self.enabled.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if self.lock_progress().running {
+            return;
+        }
+        let (dns_mode, active_profile) = {
+            let cfg = self.read_config();
+            let profile = cfg.rules.iter().find_map(|r| {
+                if !r.enabled {
+                    return None;
+                }
+                match &r.mode {
+                    RouteMode::DpiBypass(p) => Some(p.clone()),
+                    _ => None,
+                }
+            });
+            (cfg.dns_mode, profile)
+        };
+        let Some(profile) = active_profile else {
+            return;
+        };
+        // 1. Mid-session DNS poisoning detection (local OS cache check first).
+        if dns_mode == byproc_core::DnsMode::Auto && self.dns_status() == DnsStatus::Clean {
+            let known_clean = match self.known_clean_dns_ips.lock() {
+                Ok(g) => g.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            let system_ips = dns::system_resolve(crate::autotune::PROBE_TARGET_HOST);
+            if crate::autotune::should_recheck_dns(&system_ips, &known_clean) {
+                let dns_diag =
+                    dns::classify_dns_detail(crate::autotune::PROBE_TARGET_HOST, dns_mode);
+                if dns_diag.status == DnsStatus::AutoDohActive {
+                    self.diag.warn(format!(
+                        "Auto-Heal: DNS poisoning detected mid-session -> {}",
+                        dns_diag.format_log(crate::autotune::PROBE_TARGET_HOST)
+                    ));
+                    match self.dns_status.lock() {
+                        Ok(mut g) => *g = dns_diag.status,
+                        Err(p) => *p.into_inner() = dns_diag.status,
+                    }
+                    self.reconcile_capture();
+                    let flushed = dns::flush_system_dns_cache();
+                    self.diag
+                        .info(format!("Auto-Heal: DNS cache flush ok={flushed}"));
+                } else if !dns_diag.doh_ips.is_empty() {
+                    self.set_known_clean_dns_ips(dns_diag.doh_ips);
+                }
+            }
+        }
+        // 2. Isolated single-socket DPI health probe (__probe__ flow only).
+        let Some(table) = self.lock_backend().flow_table() else {
+            return;
+        };
+        let ips = if self.dns_status().needs_recovery() {
+            self.dns_resolver
+                .resolve(crate::autotune::PROBE_TARGET_HOST)
+        } else {
+            dns::system_resolve(crate::autotune::PROBE_TARGET_HOST)
+        };
+        let Some(ip) = ips
+            .iter()
+            .copied()
+            .find(std::net::IpAddr::is_ipv4)
+            .or_else(|| ips.first().copied())
+        else {
+            return;
+        };
+        let detail =
+            crate::autotune::probe_once_detail(&table, &profile, ip, crate::autotune::PROBE_PORT);
+        let should_heal = if detail.passed() {
+            heal.record_pass();
+            false
+        } else {
+            heal.record_failure(Instant::now())
+        };
+        if should_heal {
+            let current = lock_string(&self.active_profile_name).clone();
+            self.diag.warn(format!(
+                "Auto-Heal: profile '{current}' failed 2 consecutive probes ({}) -> re-running Auto-Tune",
+                detail.format_short()
+            ));
+            let summary = self.run_autotune_now();
+            info!(diagnosis = %summary, "auto-heal re-tune completed");
+        }
+    }
+
     /// Record a diagnostic line in the bounded ring buffer and `engine.log`.
     pub fn log_diag(&self, line: impl AsRef<str>) {
         self.diag.info(line);
@@ -850,6 +951,7 @@ impl EngineState {
                     active_rules_count: config.rules.iter().filter(|r| r.enabled).count(),
                     uptime_secs: self.started_at.elapsed().as_secs(),
                     version: PROTOCOL_VERSION.to_string(),
+                    engine_version: env!("CARGO_PKG_VERSION").to_string(),
                 }
             }
             Request::GetRules => Response::Rules {
@@ -1030,6 +1132,26 @@ fn merge_capture_counters(
     }
 }
 
+fn preload_cached_profile(config_path: &Path, config: &mut AppConfig) -> (String, bool) {
+    let fingerprint = crate::autotune::network_fingerprint();
+    let cache_path = match config_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("network_profiles.toml"),
+        _ => PathBuf::from("network_profiles.toml"),
+    };
+    let profile_cache = ProfileCache::new(cache_path);
+    if let Some(cached) = profile_cache.load(&fingerprint) {
+        for rule in &mut config.rules {
+            if let RouteMode::DpiBypass(current) = &mut rule.mode {
+                *current = cached.profile.clone();
+            }
+        }
+        info!(profile = %cached.name, "applied cached network profile");
+        (cached.name, true)
+    } else {
+        (String::new(), false)
+    }
+}
+
 /// Run the engine until a shutdown signal arrives (Ctrl+C, SCM stop, or an
 /// IPC `Shutdown` request — all funnel into the same channel).
 #[expect(
@@ -1065,29 +1187,15 @@ pub fn run_engine(
     // DNS path classification (zero-settings: compare-only in Auto mode).
     let dns_diag = dns::classify_dns_detail(crate::autotune::PROBE_TARGET_HOST, config.dns_mode);
     let dns_status = dns_diag.status;
+    let initial_clean_ips = if dns_status == DnsStatus::Clean {
+        dns_diag.doh_ips.clone()
+    } else {
+        Vec::new()
+    };
     let dns_log_line = dns_diag.format_log(crate::autotune::PROBE_TARGET_HOST);
     info!(dns_status = %dns_status.as_str(), %dns_log_line, "DNS path classified");
 
-    // Per-network profile cache preload (before tracker/state creation so
-    // the cached profile is the live one from the first packet).
-    let fingerprint = crate::autotune::network_fingerprint();
-    let cache_path = match config_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join("network_profiles.toml"),
-        _ => PathBuf::from("network_profiles.toml"),
-    };
-    let profile_cache = ProfileCache::new(cache_path);
-    let mut active_profile_name = String::new();
-    let mut cache_hit = false;
-    if let Some(cached) = profile_cache.load(&fingerprint) {
-        for rule in &mut config.rules {
-            if let RouteMode::DpiBypass(current) = &mut rule.mode {
-                *current = cached.profile.clone();
-            }
-        }
-        info!(profile = %cached.name, "applied cached network profile");
-        active_profile_name = cached.name;
-        cache_hit = true;
-    }
+    let (active_profile_name, cache_hit) = preload_cached_profile(&config_path, &mut config);
 
     if opts.install_ctrlc {
         install_ctrlc_handler(shutdown_tx.clone())?;
@@ -1113,6 +1221,7 @@ pub fn run_engine(
         dns_status,
         active_profile_name,
     ));
+    state.set_known_clean_dns_ips(initial_clean_ips);
     state.log_diag(dns_log_line);
     state.reconcile_capture();
     if !opts.dry_run && dns_status.needs_recovery() {
@@ -1145,13 +1254,66 @@ pub fn run_engine(
             info!(diagnosis = %summary, "startup auto-tune completed");
         });
     }
+    let autoheal = if opts.dry_run {
+        None
+    } else {
+        AutoHealGuard::start(Arc::clone(&state))
+    };
 
     signal.wait();
 
+    drop(autoheal);
     server.stop();
     state.release_capture();
     info!("shutdown complete: pipe closed, capture released, nothing left behind");
     Ok(())
+}
+
+const AUTOHEAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(45);
+
+struct AutoHealGuard {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    wake_tx: Sender<()>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AutoHealGuard {
+    fn start(state: Arc<EngineState>) -> Option<Self> {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("byproc-autoheal".to_string())
+            .spawn(move || {
+                let mut heal = AutoHealState::default();
+                while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    match wake_rx.recv_timeout(AUTOHEAL_INTERVAL) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    state.run_autoheal_tick(&mut heal);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            wake_tx,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for AutoHealGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.wake_tx.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 #[cfg(test)]

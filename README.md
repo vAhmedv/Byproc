@@ -3,7 +3,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white)](#gereksinimler)
 [![Rust](https://img.shields.io/badge/rust-pure%20std%20%2B%20Win32-dea584?logo=rust&logoColor=white)](#mimari)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-111%20passing-brightgreen)](#derleme-ve-test)
+[![Tests](https://img.shields.io/badge/tests-116%20passing-brightgreen)](#derleme-ve-test)
 
 **Windows 10/11 (x64)** için sıfır şişkinlikli, açık kaynak, **süreç-bazlı (process-aware)** split-tunnel ve DPI-bypass aracı.
 
@@ -63,15 +63,20 @@ Ayrıntılı mimari notlar: [ARCHITECTURE.md](ARCHITECTURE.md) · Geliştirme ku
 - **Şeffaf DNS kurtarma (`AutoDoh`):**
   - `Auto` / `Off` / `ForceDoh` modları — sistem DNS ayarlarına dokunmadan yalnızca zehirlenme tespit edilirse motor içi WinHTTP DoH devreye girer.
   - Sağlayıcı yedek sırası: `1.1.1.1` → `9.9.9.9` → `8.8.8.8` → `1.0.0.1` (`Accept: application/dns-message`).
-  - `A` ve `AAAA` sorguları ayrı önbelleklenir ve yalnızca sorulan kayıt türü döndürülür.
-  - Yerel/loopback DNS (`127.0.0.1:53`, `::1:53`, örn. `dnscrypt-proxy` / AdGuard) asla gasp edilmez.
+  - `A`, `AAAA` ve `HTTPS` (`qtype=65`) sorguları DoH üzerinden geçirilir; boş `AAAA` (`NODATA`) ve `NXDOMAIN` yanıtları önbelleklenip doğrudan döndürülür, zehirli ISS DNS'ine sızdırılmaz.
+  - `AutoDohActive` / `ForceDoh` açıldığında yalnızca uçucu bellek içi DNS önbelleği (`DnsFlushResolverCache`) temizlenir; yerel/loopback DNS (`127.0.0.1:53`, `::1:53`, örn. `dnscrypt-proxy` / AdGuard) asla gasp edilmez.
+  - 4 thread'li DNS işçi havuzu (`1.5s` timeout, `256` kuyruk).
+- **Çalışma zamanı Auto-Heal:** Oturum ortasında DNS zehirlenmesi veya üst üste 2 izole DPI probe başarısızlığı (5 dk bekleme süreli) tespit edilirse otomatik olarak `AutoDoh` ve/veya Auto-Tune yeniden çalıştırılır; listede olmayan uygulamalara dokunulmaz.
+- **Uygulama içi tek tık güncelleme:** Yeni `Byproc.exe` açıldığında kurulu hizmet eskiyse otomatik algılanır ve **`Hizmeti Güncelle`** düğmesi gösterilir.
 - **Kolay teşhis ve destek günlüğü:** Pencere içinde canlı Auto-Tune ilerleme çubuğu, salt okunur tanılama günlüğü (`engine.log`, 256 KB sınırı), **Günlüğü Kopyala** ve **Log Klasörünü Aç** düğmeleri.
+
+> **Canlı doğrulama:** **Superonline** ve **Türk Telekom (TTNET)** üzerinde Discord yazışma, güncelleme (`updates.discord.com`) ve ses kanalı canlı olarak doğrulanmıştır.
 
 ---
 
 ## Kurulum (Son Kullanıcı)
 
-1. Tek dosyalık **`Byproc.exe`** (~3.46 MiB) dosyasını çalıştırın.
+1. Tek dosyalık **`Byproc.exe`** (~3.49 MiB) dosyasını çalıştırın.
 2. **Hizmet Olarak Kur** düğmesine tıklayın (tek UAC onayı; PowerShell betiği gerekmez).
 3. `Byproc` çalışma dosyalarını `%ProgramFiles%\Byproc\` altına, varsayılan Discord kuralını `%ProgramData%\Byproc\config.toml` dosyasına yerleştirir, `ByprocService`'i başlatır ve Auto-Tune ile ağınıza uygun profili otomatik bulur.
 4. İşlem tamamlandıktan sonra **indirdiğiniz `Byproc.exe` dosyasını silebilirsiniz**. Ayarları tekrar açmak için `%ProgramFiles%\Byproc\Byproc.exe` dosyasını çalıştırabilirsiniz.
@@ -108,7 +113,13 @@ cargo test --workspace
 .\scripts\build-standalone.ps1
 ```
 
-Çıktı: `dist\Byproc.exe` (~3.46 MiB, `byproc-engine.exe` + `WinDivert.dll` + `WinDivert64.sys` gömülü tek dosya; `dist/` `.gitignore` altındadır).
+Çıktı: `dist\Byproc.exe` (~3.49 MiB, `byproc-engine.exe` + `WinDivert.dll` + `WinDivert64.sys` gömülü tek dosya; `dist/` `.gitignore` altındadır).
+
+Release öncesi canlı smoke test (Yönetici kabuğunda):
+
+```powershell
+.\scripts\smoke-test.ps1
+```
 
 ### 4. Geliştirici CLI Komutları
 
@@ -144,8 +155,9 @@ Yapılandırma örneği için [config.example.toml](config.example.toml) dosyas�
 ## Yol Haritası
 
 - [x] **v0.1.0:** Süreç-bazlı DPI-bypass çekirdeği, Auto-Tune, Named Pipe IPC, SCM hizmeti (canlı doğrulandı).
-- [x] **v0.2.0 (mevcut):** Sessiz `ByprocService`, tek dosyalık `Byproc.exe` (~3.46 MiB), canlı ilerleme çubuğu + `DiagLog`, çok sağlayıcılı/loopback-korumalı `AutoDoh`, 19 adaylı çoklu hedef Auto-Tune ve IPv6 kontrolü.
-- [ ] **Faz 3.7:** Çalışma zamanı **Auto-Heal** (ISS profil değişiminde otomatik yeniden tarama) ve ses/STUN için `udp_fake` Auto-Tune seçimi.
+- [x] **v0.2.0 – v0.2.1:** Sessiz `ByprocService`, tek dosyalık `Byproc.exe`, canlı ilerleme + `DiagLog`, 19 adaylı çoklu hedef Auto-Tune, `NODATA`/`AAAA`/`HTTPS` DoH düzeltmesi ve büyük `ClientHello` koruması (Superonline & Türk Telekom doğrulandı).
+- [x] **v0.2.2 (mevcut):** Çalışma zamanı **Auto-Heal**, uygulama içi tek tık **Hizmeti Güncelle** ve otomatik `scripts/smoke-test.ps1`.
+- [ ] **Faz 3.7:** Ses/STUN için `udp_fake` Auto-Tune seçimi.
 - [ ] **Faz 4:** Uygulama bazında `SOCKS5` / `HTTP Proxy` / `WireGuard` akış yönlendirme (DPI ile aşılamayan IP engelleri için).
 
 ---

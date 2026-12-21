@@ -156,6 +156,8 @@ pub struct UiState {
     pub autotune_total: usize,
     pub autotune_current: String,
     pub autotune_elapsed_ms: u64,
+    pub ui_version: String,
+    pub engine_version: String,
     pub version: u64,
 }
 
@@ -185,9 +187,11 @@ impl Default for UiState {
             log_lines: Vec::new(),
             autotune_running: false,
             autotune_step: 0,
-            autotune_total: 14,
+            autotune_total: 19,
             autotune_current: String::new(),
             autotune_elapsed_ms: 0,
+            ui_version: env!("CARGO_PKG_VERSION").to_string(),
+            engine_version: String::new(),
             version: 0,
         }
     }
@@ -245,6 +249,18 @@ impl UiState {
         !norm_installed.is_empty() && norm_installed != norm_local
     }
 
+    /// True when the running UI binary is newer than the installed `ByprocService`
+    /// (including pre-v0.2.2 services that report an empty `engine_version`).
+    pub fn update_available(&self) -> bool {
+        if !self.connected || !self.service.is_installed() || !self.local_files.is_ready() {
+            return false;
+        }
+        if self.engine_version.is_empty() {
+            return true;
+        }
+        is_newer_version(&self.ui_version, &self.engine_version)
+    }
+
     /// Actionable Turkish warning banner, or empty string when healthy.
     pub fn warning_text(&self) -> String {
         if !self.local_files.is_ready() {
@@ -256,6 +272,17 @@ impl UiState {
         if let DriverConflict::ForeignDriver { path } = &self.driver_conflict {
             return format!(
                 "Uyarı: Farklı bir WinDivert sürücüsü yüklü ({path}). SplitWire/GoodbyeDPI açıksa kapatın."
+            );
+        }
+        if self.update_available() {
+            let cur = if self.engine_version.is_empty() {
+                "eski sürüm".to_string()
+            } else {
+                format!("v{}", self.engine_version)
+            };
+            return format!(
+                "Güncelleme mevcut ({cur} → v{}). \"Hizmeti Güncelle\" düğmesine tıklayın.",
+                self.ui_version
             );
         }
         if self.service_path_mismatch() {
@@ -334,6 +361,16 @@ impl UiState {
         use std::fmt::Write as _;
         let mut out = String::new();
         let _ = writeln!(out, "=== Byproc Destek Raporu ===");
+        let _ = writeln!(
+            out,
+            "Sürüm: UI v{} | Motor {}",
+            self.ui_version,
+            if self.engine_version.is_empty() {
+                "eski/bilinmiyor"
+            } else {
+                self.engine_version.as_str()
+            }
+        );
         let _ = writeln!(out, "Durum: {}", self.status_text());
         let _ = writeln!(
             out,
@@ -400,6 +437,7 @@ impl UiState {
             || self.autotune_total != other.autotune_total
             || self.autotune_current != other.autotune_current
             || self.autotune_elapsed_ms != other.autotune_elapsed_ms
+            || self.engine_version != other.engine_version
             || self.apps != other.apps;
         if changed {
             self.connected = other.connected;
@@ -425,12 +463,38 @@ impl UiState {
             self.autotune_total = other.autotune_total;
             self.autotune_current.clone_from(&other.autotune_current);
             self.autotune_elapsed_ms = other.autotune_elapsed_ms;
+            self.engine_version.clone_from(&other.engine_version);
             if !other.apps.is_empty() {
                 self.apps.clone_from(&other.apps);
             }
             self.version += 1;
         }
         changed
+    }
+}
+
+/// Parse a dotted `major.minor.patch` version (ignoring any leading `v`).
+fn parse_semver(v: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = v.trim().strip_prefix('v').unwrap_or(v.trim());
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    let patch = parts
+        .next()
+        .unwrap_or("0")
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("0")
+        .parse::<u32>()
+        .ok()?;
+    Some((major, minor, patch))
+}
+
+/// True when `local` is strictly newer than `installed`.
+pub fn is_newer_version(local: &str, installed: &str) -> bool {
+    match (parse_semver(local), parse_semver(installed)) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
     }
 }
 
@@ -646,5 +710,40 @@ mod tests {
         assert!(report.contains("Byproc Destek Raporu"));
         assert!(report.contains("tr-disorder-seqovl"));
         assert!(report.contains("test log line"));
+    }
+
+    #[test]
+    fn version_comparison_and_update_available() {
+        assert!(is_newer_version("0.2.2", "0.2.1"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(!is_newer_version("0.2.2", "0.2.2"));
+        assert!(!is_newer_version("0.2.1", "0.2.2"));
+        assert!(!is_newer_version("bad", "0.2.1"));
+
+        let mut s = UiState {
+            connected: true,
+            ui_version: "0.2.2".to_string(),
+            engine_version: "0.2.1".to_string(),
+            service: ServiceStateInfo::Running {
+                exe_path: r"C:\Program Files\Byproc\byproc-engine.exe --service".to_string(),
+            },
+            local_files: LocalFiles {
+                engine_exe: Some(PathBuf::from(r"C:\Program Files\Byproc\byproc-engine.exe")),
+                windivert_dll: true,
+                windivert_sys: true,
+            },
+            ..UiState::default()
+        };
+        assert!(s.update_available());
+        assert!(s.warning_text().contains("Hizmeti Güncelle"));
+
+        // Empty engine_version from pre-v0.2.2 service also prompts update.
+        s.engine_version.clear();
+        assert!(s.update_available());
+
+        // Matching version clears update prompt.
+        s.engine_version = "0.2.2".to_string();
+        assert!(!s.update_available());
+        assert!(!s.warning_text().contains("Hizmeti Güncelle"));
     }
 }

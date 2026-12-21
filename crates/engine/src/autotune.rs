@@ -731,6 +731,51 @@ impl Drop for NetworkWatcher {
     }
 }
 
+/// Pure state machine for runtime Auto-Heal: requires two consecutive
+/// failed health probes and respects a cooldown before re-running Auto-Tune.
+#[derive(Debug, Clone, Default)]
+pub struct AutoHealState {
+    consecutive_failures: u8,
+    last_heal_at: Option<Instant>,
+}
+
+impl AutoHealState {
+    pub const FAILURE_THRESHOLD: u8 = 2;
+    pub const COOLDOWN: Duration = Duration::from_secs(300);
+
+    /// Record a successful health probe (resets the failure counter).
+    pub fn record_pass(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    /// Record a failed health probe. Returns `true` iff Auto-Tune should be
+    /// re-run now (threshold reached and cooldown elapsed).
+    pub fn record_failure(&mut self, now: Instant) -> bool {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures < Self::FAILURE_THRESHOLD {
+            return false;
+        }
+        if let Some(last) = self.last_heal_at {
+            if now.duration_since(last) < Self::COOLDOWN {
+                return false;
+            }
+        }
+        self.consecutive_failures = 0;
+        self.last_heal_at = Some(now);
+        true
+    }
+}
+
+/// True when a running engine currently marked `clean` should re-verify DNS
+/// against `DoH` (i.e. system resolver started returning an IP outside the
+/// last known clean set, such as an ISP hijack address appearing mid-session).
+pub fn should_recheck_dns(system_ips: &[IpAddr], known_clean_ips: &[IpAddr]) -> bool {
+    if known_clean_ips.is_empty() {
+        return false;
+    }
+    system_ips.is_empty() || system_ips.iter().any(|ip| !known_clean_ips.contains(ip))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,5 +978,42 @@ mod tests {
         assert_eq!(loaded.profile, test_profile());
         assert!(cache.load("gw=10.0.0.1;if=3").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_heal_requires_two_failures_and_respects_cooldown() {
+        let mut heal = AutoHealState::default();
+        let t0 = Instant::now();
+        assert!(!heal.record_failure(t0), "first failure must not trigger");
+        heal.record_pass();
+        assert!(!heal.record_failure(t0 + Duration::from_secs(20)));
+        assert!(
+            heal.record_failure(t0 + Duration::from_secs(30)),
+            "second consecutive failure triggers heal"
+        );
+        // Inside 5-minute cooldown: must not re-trigger.
+        assert!(!heal.record_failure(t0 + Duration::from_secs(60)));
+        assert!(!heal.record_failure(t0 + Duration::from_secs(70)));
+        // After cooldown expires: triggers again on 2nd failure.
+        let after = t0 + AutoHealState::COOLDOWN + Duration::from_secs(40);
+        assert!(heal.record_failure(after));
+    }
+
+    #[test]
+    fn dns_recheck_triggers_on_new_poisoned_ip() {
+        let clean = [
+            IpAddr::from([162, 159, 135, 232]),
+            IpAddr::from([162, 159, 136, 232]),
+        ];
+        assert!(!should_recheck_dns(&clean[..1], &clean));
+        assert!(should_recheck_dns(
+            &[IpAddr::from([195, 175, 254, 2])],
+            &clean
+        ));
+        assert!(should_recheck_dns(&[], &clean));
+        assert!(!should_recheck_dns(
+            &[IpAddr::from([195, 175, 254, 2])],
+            &[]
+        ));
     }
 }

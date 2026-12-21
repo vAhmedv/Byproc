@@ -85,6 +85,7 @@ fn refresh_from_engine(
         dns_status,
         last_diagnosis,
         active_rules,
+        engine_version,
     ) = match client.request(Request::GetStatus)? {
         Response::Status {
             engine_running,
@@ -94,6 +95,7 @@ fn refresh_from_engine(
             dns_status,
             last_diagnosis,
             active_rules_count,
+            engine_version,
             ..
         } => (
             !engine_running,
@@ -103,6 +105,7 @@ fn refresh_from_engine(
             dns_status,
             last_diagnosis,
             active_rules_count,
+            engine_version,
         ),
         other => return Err(format!("unexpected status response: {other:?}")),
     };
@@ -160,6 +163,8 @@ fn refresh_from_engine(
         autotune_total: logs.autotune_total,
         autotune_current: logs.autotune_current,
         autotune_elapsed_ms: logs.autotune_elapsed_ms,
+        ui_version: slot.ui_version.clone(),
+        engine_version,
         version: slot.version,
     };
     Ok(slot.merge_poll(&fresh))
