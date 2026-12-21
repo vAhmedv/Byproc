@@ -271,7 +271,7 @@ impl UiState {
         }
         if let DriverConflict::ForeignDriver { path } = &self.driver_conflict {
             return format!(
-                "Uyarı: Farklı bir WinDivert sürücüsü yüklü ({path}). SplitWire/GoodbyeDPI açıksa kapatın."
+                "Uyarı: Farklı bir WinDivert yüklü ({path}). \"Çakışmayı Çöz\" ile temizleyin."
             );
         }
         if self.update_available() {
@@ -547,6 +547,153 @@ pub fn unique_rule_id(base: &str, existing: &[AppRule]) -> String {
     base.to_string()
 }
 
+/// One-click ready rule preset for popular desktop applications.
+#[derive(Debug, Clone)]
+pub struct AppPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub display_name: &'static str,
+    pub include_children: bool,
+    pub criteria: fn() -> MatchCriteria,
+}
+
+fn discord_criteria() -> MatchCriteria {
+    MatchCriteria::Any {
+        patterns: vec![
+            MatchCriteria::Glob {
+                pattern: r"**\Discord\app-*\Discord.exe".to_string(),
+            },
+            MatchCriteria::Glob {
+                pattern: r"**\Discord\Update.exe".to_string(),
+            },
+        ],
+    }
+}
+
+fn roblox_criteria() -> MatchCriteria {
+    MatchCriteria::Any {
+        patterns: vec![
+            MatchCriteria::Glob {
+                pattern: r"**\Roblox\Versions\*\RobloxPlayerBeta.exe".to_string(),
+            },
+            MatchCriteria::Glob {
+                pattern: r"**\Roblox\Versions\*\RobloxPlayerLauncher.exe".to_string(),
+            },
+        ],
+    }
+}
+
+fn steam_criteria() -> MatchCriteria {
+    MatchCriteria::ExactName {
+        exe_name: "steam.exe".to_string(),
+    }
+}
+
+fn brave_criteria() -> MatchCriteria {
+    MatchCriteria::ExactName {
+        exe_name: "brave.exe".to_string(),
+    }
+}
+
+fn chrome_criteria() -> MatchCriteria {
+    MatchCriteria::ExactName {
+        exe_name: "chrome.exe".to_string(),
+    }
+}
+
+fn spotify_criteria() -> MatchCriteria {
+    MatchCriteria::ExactName {
+        exe_name: "Spotify.exe".to_string(),
+    }
+}
+
+fn telegram_criteria() -> MatchCriteria {
+    MatchCriteria::ExactName {
+        exe_name: "Telegram.exe".to_string(),
+    }
+}
+
+/// Curated one-click application presets shown in the "Hızlı Ekle ▾" menu.
+pub fn quick_presets() -> Vec<AppPreset> {
+    vec![
+        AppPreset {
+            id: "discord",
+            label: "Discord (app + Update.exe)",
+            display_name: "Discord",
+            include_children: true,
+            criteria: discord_criteria,
+        },
+        AppPreset {
+            id: "roblox",
+            label: "Roblox (Player + Launcher)",
+            display_name: "Roblox",
+            include_children: true,
+            criteria: roblox_criteria,
+        },
+        AppPreset {
+            id: "steam",
+            label: "Steam (steam.exe)",
+            display_name: "Steam",
+            include_children: true,
+            criteria: steam_criteria,
+        },
+        AppPreset {
+            id: "brave",
+            label: "Brave Tarayıcı (brave.exe)",
+            display_name: "Brave",
+            include_children: false,
+            criteria: brave_criteria,
+        },
+        AppPreset {
+            id: "chrome",
+            label: "Google Chrome (chrome.exe)",
+            display_name: "Chrome",
+            include_children: false,
+            criteria: chrome_criteria,
+        },
+        AppPreset {
+            id: "spotify",
+            label: "Spotify (Spotify.exe)",
+            display_name: "Spotify",
+            include_children: false,
+            criteria: spotify_criteria,
+        },
+        AppPreset {
+            id: "telegram",
+            label: "Telegram (Telegram.exe)",
+            display_name: "Telegram",
+            include_children: false,
+            criteria: telegram_criteria,
+        },
+    ]
+}
+
+/// Add `preset` to `config` if not already present, inheriting the currently
+/// active `DpiProfile` (from any existing `DpiBypass` rule) so Auto-Tune
+/// results apply immediately to newly added apps.
+pub fn apply_preset_rule(config: &mut AppConfig, preset: &AppPreset) -> bool {
+    if config.rules.iter().any(|r| r.id == preset.id) {
+        return false;
+    }
+    let inherited_profile = config
+        .rules
+        .iter()
+        .find_map(|r| match &r.mode {
+            RouteMode::DpiBypass(p) => Some(p.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    config.rules.push(AppRule {
+        id: preset.id.to_string(),
+        name: preset.display_name.to_string(),
+        enabled: true,
+        match_criteria: (preset.criteria)(),
+        include_children: preset.include_children,
+        mode: RouteMode::DpiBypass(inherited_profile),
+    });
+    true
+}
+
 /// Build a new enabled `DpiBypass` rule for an executable name.
 pub fn make_exe_rule(exe_name: String, existing: &[AppRule]) -> AppRule {
     let base = slugify(&exe_name);
@@ -745,5 +892,31 @@ mod tests {
         s.engine_version = "0.2.2".to_string();
         assert!(!s.update_available());
         assert!(!s.warning_text().contains("Hizmeti Güncelle"));
+    }
+
+    #[test]
+    fn quick_presets_add_without_duplicates_and_inherit_profile() {
+        let presets = quick_presets();
+        assert!(presets.len() >= 6);
+        let custom = DpiProfile {
+            seqovl: Some(1),
+            reverse_order: true,
+            ..DpiProfile::default()
+        };
+        let mut cfg = AppConfig::new(vec![AppRule {
+            id: "discord".to_string(),
+            name: "Discord".to_string(),
+            enabled: true,
+            match_criteria: discord_criteria(),
+            include_children: true,
+            mode: RouteMode::DpiBypass(custom.clone()),
+        }]);
+        // Duplicate preset rejected.
+        assert!(!apply_preset_rule(&mut cfg, &presets[0]));
+        // Roblox preset added and inherits active DPI profile.
+        let roblox = presets.iter().find(|p| p.id == "roblox").expect("roblox");
+        assert!(apply_preset_rule(&mut cfg, roblox));
+        assert_eq!(cfg.rules.len(), 2);
+        assert_eq!(cfg.rules[1].mode, RouteMode::DpiBypass(custom));
     }
 }

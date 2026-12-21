@@ -12,7 +12,7 @@ use byproc_core::{DpiProfile, FakeMode, QuicPolicy, SplitMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -33,6 +33,9 @@ pub const PROBE_CONFIRM_HOSTS: [&str; 3] = [
     "updates.discord.com",
 ];
 pub const PROBE_PORT: u16 = 443;
+pub const STUN_PROBE_HOST: &str = "stun.cloudflare.com";
+pub const STUN_PROBE_PORT: u16 = 3478;
+const STUN_MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 
 /// Resolved hostname + IP pair used for multi-target and IPv6 confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -731,6 +734,73 @@ impl Drop for NetworkWatcher {
     }
 }
 
+/// Result of the optional UDP/STUN reachability check during Auto-Tune.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpStunOutcome {
+    Reachable,
+    Blocked,
+}
+
+/// Build a minimal 20-byte RFC 5389 STUN Binding Request.
+pub fn build_stun_binding_request(tx_id: [u8; 12]) -> [u8; 20] {
+    let mut pkt = [0u8; 20];
+    pkt[0] = 0x00;
+    pkt[1] = 0x01; // Binding Request
+    pkt[2] = 0x00;
+    pkt[3] = 0x00; // message length = 0
+    pkt[4..8].copy_from_slice(&STUN_MAGIC_COOKIE);
+    pkt[8..20].copy_from_slice(&tx_id);
+    pkt
+}
+
+/// True when `bytes` is a valid RFC 5389 STUN Binding Success Response
+/// (`0x0101`) matching `tx_id`.
+pub fn is_valid_stun_binding_response(bytes: &[u8], tx_id: &[u8; 12]) -> bool {
+    bytes.len() >= 20
+        && bytes[0] == 0x01
+        && bytes[1] == 0x01
+        && bytes[4..8] == STUN_MAGIC_COOKIE
+        && &bytes[8..20] == tx_id
+}
+
+/// Probe whether raw UDP/STUN passes cleanly to `ip:port`.
+pub fn probe_udp_stun(ip: IpAddr, port: u16, timeout: Duration) -> bool {
+    let bind_addr = match ip {
+        IpAddr::V4(_) => "0.0.0.0:0",
+        IpAddr::V6(_) => "[::]:0",
+    };
+    let Ok(socket) = UdpSocket::bind(bind_addr) else {
+        return true; // fail open: cannot test locally
+    };
+    let _ = socket.set_read_timeout(Some(timeout));
+    let tx_id = [
+        0x42, 0x59, 0x50, 0x52, 0x4F, 0x43, 0x53, 0x54, 0x55, 0x4E, 0x01, 0x02,
+    ];
+    let req = build_stun_binding_request(tx_id);
+    let target = SocketAddr::new(ip, port);
+    if socket.send_to(&req, target).is_err() {
+        return true; // fail open if local send fails
+    }
+    let mut buf = [0u8; 128];
+    matches!(socket.recv_from(&mut buf), Ok((n, _)) if is_valid_stun_binding_response(&buf[..n], &tx_id))
+}
+
+/// Enable lightweight voice/STUN `udp_fake` (first 2 packets only) when
+/// raw UDP/STUN fails; leave it off when UDP passes cleanly.
+pub fn apply_udp_fake_decision(profile: &mut DpiProfile, stun_outcome: UdpStunOutcome) {
+    match stun_outcome {
+        UdpStunOutcome::Reachable => {
+            profile.udp_fake.enabled = false;
+        }
+        UdpStunOutcome::Blocked => {
+            profile.udp_fake.enabled = true;
+            profile.udp_fake.auto_ttl = true;
+            profile.udp_fake.first_packets = 2;
+            profile.udp_fake.fake_repeats = 2;
+        }
+    }
+}
+
 /// Pure state machine for runtime Auto-Heal: requires two consecutive
 /// failed health probes and respects a cooldown before re-running Auto-Tune.
 #[derive(Debug, Clone, Default)]
@@ -1015,5 +1085,51 @@ mod tests {
             &[IpAddr::from([195, 175, 254, 2])],
             &[]
         ));
+    }
+
+    #[test]
+    fn stun_probe_and_udp_fake_decision() {
+        let tx_id = [1u8; 12];
+        let req = build_stun_binding_request(tx_id);
+        assert_eq!(&req[0..2], &[0x00, 0x01]);
+        assert_eq!(&req[4..8], &STUN_MAGIC_COOKIE);
+        assert!(!is_valid_stun_binding_response(&req, &tx_id));
+
+        let mut ok_resp = req;
+        ok_resp[0] = 0x01;
+        ok_resp[1] = 0x01;
+        assert!(is_valid_stun_binding_response(&ok_resp, &tx_id));
+        assert!(!is_valid_stun_binding_response(&ok_resp, &[2u8; 12]));
+
+        // Live loopback STUN responder -> Reachable.
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind stun");
+        let port = server.local_addr().expect("addr").port();
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            if let Ok((n, from)) = server.recv_from(&mut buf) {
+                if n >= 20 {
+                    let mut resp = [0u8; 20];
+                    resp[0] = 0x01;
+                    resp[1] = 0x01;
+                    resp[4..20].copy_from_slice(&buf[4..20]);
+                    let _ = server.send_to(&resp, from);
+                }
+            }
+        });
+        assert!(probe_udp_stun(
+            IpAddr::from([127, 0, 0, 1]),
+            port,
+            Duration::from_millis(300)
+        ));
+        let _ = handle.join();
+
+        // Apply decision cleanly.
+        let mut p = DpiProfile::default();
+        apply_udp_fake_decision(&mut p, UdpStunOutcome::Blocked);
+        assert!(p.udp_fake.enabled);
+        assert!(p.udp_fake.auto_ttl);
+        assert_eq!(p.udp_fake.first_packets, 2);
+        apply_udp_fake_decision(&mut p, UdpStunOutcome::Reachable);
+        assert!(!p.udp_fake.enabled);
     }
 }

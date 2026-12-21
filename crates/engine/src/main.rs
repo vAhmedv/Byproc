@@ -66,6 +66,10 @@ struct Args {
     /// Stop the running Windows Service (`ByprocService`). Elevated.
     #[arg(long)]
     stop_service: bool,
+    /// Stop known conflicting DPI services (e.g. `GoodbyeDPI`) and remove any
+    /// foreign-signed `WinDivert` driver registration. Elevated.
+    #[arg(long)]
+    clean_driver_conflict: bool,
     /// Copy runtime files into `%ProgramFiles%\Byproc` and install/start the
     /// silent service (used by the standalone single-file `Byproc.exe`). Elevated.
     #[arg(long)]
@@ -148,6 +152,12 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         info!("{message}");
         return Ok(());
     }
+    if args.clean_driver_conflict {
+        let message =
+            service_ctrl::clean_driver_conflict().map_err(|e| -> Box<dyn Error> { e.into() })?;
+        info!("{message}");
+        return Ok(());
+    }
     if args.service {
         return service_ctrl::run_as_service();
     }
@@ -216,6 +226,7 @@ mod tests {
             uninstall_service: false,
             start_service: false,
             stop_service: false,
+            clean_driver_conflict: false,
             install_bundle: false,
             ui_source: None,
         }

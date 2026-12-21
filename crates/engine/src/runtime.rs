@@ -767,14 +767,16 @@ impl EngineState {
                     .to_string()
             }
             crate::autotune::Diagnosis::SniDpi => {
-                match (outcome.winner_name, &outcome.winner_profile) {
-                    (Some(name), Some(profile)) => {
-                        self.apply_profile(name, profile);
+                match (outcome.winner_name, outcome.winner_profile) {
+                    (Some(name), Some(mut profile)) => {
+                        self.maybe_configure_udp_fake(&mut profile);
+                        self.apply_profile(name, &profile);
                         let fingerprint = crate::autotune::network_fingerprint();
-                        self.network_cache.store(&fingerprint, name, profile);
+                        self.network_cache.store(&fingerprint, name, &profile);
                         format!(
-                            "SNI DPI blocked; winner {name} in {}ms (tried: {})",
+                            "SNI DPI blocked; winner {name} in {}ms (udp_fake={}, tried: {})",
                             outcome.elapsed_ms,
+                            profile.udp_fake.enabled,
                             outcome.tried.join(", ")
                         )
                     }
@@ -784,6 +786,46 @@ impl EngineState {
                     ),
                 }
             }
+        }
+    }
+
+    fn maybe_configure_udp_fake(&self, profile: &mut DpiProfile) {
+        let ips = if self.dns_status().needs_recovery() {
+            self.dns_resolver.resolve(crate::autotune::STUN_PROBE_HOST)
+        } else {
+            dns::system_resolve(crate::autotune::STUN_PROBE_HOST)
+        };
+        let Some(stun_ip) = ips
+            .iter()
+            .copied()
+            .find(std::net::IpAddr::is_ipv4)
+            .or_else(|| ips.first().copied())
+        else {
+            self.diag
+                .info("UDP/STUN check skipped (could not resolve STUN host); udp_fake off");
+            return;
+        };
+        let ok = crate::autotune::probe_udp_stun(
+            stun_ip,
+            crate::autotune::STUN_PROBE_PORT,
+            std::time::Duration::from_millis(700),
+        );
+        let outcome = if ok {
+            crate::autotune::UdpStunOutcome::Reachable
+        } else {
+            crate::autotune::UdpStunOutcome::Blocked
+        };
+        crate::autotune::apply_udp_fake_decision(profile, outcome);
+        if ok {
+            self.diag.info(format!(
+                "UDP/STUN check: PASS ({stun_ip}:{}) -> udp_fake off",
+                crate::autotune::STUN_PROBE_PORT
+            ));
+        } else {
+            self.diag.warn(format!(
+                "UDP/STUN check: TIMEOUT ({stun_ip}:{}) -> enabling lightweight udp_fake (auto_ttl, first=2, repeats=2)",
+                crate::autotune::STUN_PROBE_PORT
+            ));
         }
     }
 

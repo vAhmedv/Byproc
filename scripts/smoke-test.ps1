@@ -131,6 +131,9 @@ mode = { type = "dpi_bypass", config = { split_mode = { payload_offset = 2 }, re
     $winnerLine = ($doneLines | Where-Object { $_ -like "*Auto-Tune done:*" } | Select-Object -Last 1)
     Record ($winnerLine -like "*winner*") "Multi-Target Auto-Tune" "$winnerLine"
 
+    $stunLine = ($doneLines | Where-Object { $_ -like "*UDP/STUN check:*" } | Select-Object -Last 1)
+    Record (-not [string]::IsNullOrEmpty($stunLine)) "UDP/STUN Auto-Tune Probe" "$stunLine"
+
     $flushLine = ($doneLines | Where-Object { $_ -like "*DNS cache flush*" } | Select-Object -Last 1)
     Record ($flushLine -like "*ok=true*") "DNS Cache Flush" "$flushLine"
 

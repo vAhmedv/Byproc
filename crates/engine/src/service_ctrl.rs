@@ -318,6 +318,54 @@ pub fn start_service() -> Result<String, String> {
     Ok(format!("service '{SERVICE_NAME}' started"))
 }
 
+/// Known conflicting DPI services that may keep a foreign-signed `WinDivert` driver loaded.
+const CONFLICTING_DPI_SERVICES: [&str; 4] = ["GoodbyeDPI", "zapret", "winws", "splitwire"];
+
+/// Stop known conflicting DPI services (if running) and stop/delete the
+/// `WinDivert` driver service so Byproc can load its own signed driver cleanly.
+/// Never modifies unrelated services, Registry proxy, DNS, or `hosts`.
+pub fn clean_driver_conflict() -> Result<String, String> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| elevated_hint("open SCM", e))?;
+    let mut cleaned: Vec<&'static str> = Vec::new();
+    for name in CONFLICTING_DPI_SERVICES {
+        if let Ok(svc) =
+            manager.open_service(name, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)
+        {
+            if let Ok(status) = svc.query_status() {
+                if status.current_state != ServiceState::Stopped {
+                    let _ = svc.stop();
+                    wait_service_stopped(&svc);
+                    cleaned.push(name);
+                }
+            }
+        }
+    }
+    if let Ok(wd) = manager.open_service(
+        "WinDivert",
+        ServiceAccess::STOP | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE,
+    ) {
+        if let Ok(status) = wd.query_status() {
+            if status.current_state != ServiceState::Stopped {
+                let _ = wd.stop();
+                wait_service_stopped(&wd);
+            }
+        }
+        let _ = wd.delete();
+        drop(wd);
+        std::thread::sleep(Duration::from_millis(350));
+        cleaned.push("WinDivert");
+    }
+    if cleaned.is_empty() {
+        Ok("no conflicting DPI service or WinDivert driver found".to_string())
+    } else {
+        Ok(format!(
+            "cleaned conflicting driver/services: {}",
+            cleaned.join(", ")
+        ))
+    }
+}
+
 /// Stop an installed `ByprocService` without uninstalling it.
 pub fn stop_service() -> Result<String, String> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)

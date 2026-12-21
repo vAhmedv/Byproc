@@ -3,7 +3,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white)](#gereksinimler)
 [![Rust](https://img.shields.io/badge/rust-pure%20std%20%2B%20Win32-dea584?logo=rust&logoColor=white)](#mimari)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-116%20passing-brightgreen)](#derleme-ve-test)
+[![Tests](https://img.shields.io/badge/tests-118%20passing-brightgreen)](#derleme-ve-test)
 
 **Windows 10/11 (x64)** için sıfır şişkinlikli, açık kaynak, **süreç-bazlı (process-aware)** split-tunnel ve DPI-bypass aracı.
 
@@ -48,10 +48,11 @@ Ayrıntılı mimari notlar: [ARCHITECTURE.md](ARCHITECTURE.md) · Geliştirme ku
 
 ## Özellikler
 
-- **Akıllı süreç eşleştirme:** `exact_name`, `path_prefix`, `glob` (`app-*\Discord.exe` gibi güncellenen klasörlere dayanıklı), `any` (`Discord.exe` + `Update.exe`) ve isteğe bağlı alt süreç kalıtımı (`include_children`).
+- **Akıllı süreç eşleştirme:** `exact_name`, `path_prefix`, `glob` (`app-*\Discord.exe` gibi güncellenen klasörlere dayanıklı), `any` (`Discord.exe` + `Update.exe`) ve isteğe bağlı alt süreç kalıtımı (`include_children`). **Hızlı Ekle ▾** menüsünde hazır şablonlar: Discord, Roblox, Steam, Brave, Chrome, Spotify, Telegram.
 - **Otomatik ISS profilleme (Auto-Tune):**
   - **19 adaylı** merdiven (`tr-disorder-seqovl` 1. sırada; `multisplit`, `fakeddisorder`, `padded-fake-517`, `badts`, `md5sig`, `auto-ttl`, `badseq`, `wrong-chksum` vb.).
-  - **Çoklu hedef doğrulaması:** Kazanan profil yalnızca `discord.com` (2/2 `ServerHello`) ile yetinmez; `gateway.discord.gg` ve `cdn.discordapp.com` üzerinde de doğrulanır.
+  - **Çoklu hedef doğrulaması:** Kazanan profil `discord.com` (2/2 `ServerHello`), `gateway.discord.gg`, `cdn.discordapp.com` ve `updates.discord.com` üzerinde doğrulanır.
+  - **Ses / WebRTC (`udp_fake`) Auto-Tune:** Kazanan profil sonrasında `stun.cloudflare.com:3478` üzerinde zararsız RFC 5389 STUN kontrolü yapılır; yalnızca UDP/STUN engelliyse seçili uygulamanın ses portlarında (`443`, `50000–50100`) ilk 2 paket için hafif `udp_fake` açılır.
   - **IPv6 farkındalığı:** Sistemde `AAAA` adresi mevcutsa kazanan profil IPv6 üzerinde de test edilip günlüğe yazılır (IPv6 yoksa sıfır ek gecikme).
   - **Ağ değişimi önbelleği:** `NotifyIpInterfaceChange` ile ağ değiştiğinde profil `network_profiles.toml`'dan anında yüklenir veya yeniden taranır.
 - **DPI motoru (`crates/core/src/dpi.rs`):**
@@ -76,7 +77,7 @@ Ayrıntılı mimari notlar: [ARCHITECTURE.md](ARCHITECTURE.md) · Geliştirme ku
 
 ## Kurulum (Son Kullanıcı)
 
-1. Tek dosyalık **`Byproc.exe`** (~3.49 MiB) dosyasını çalıştırın.
+1. Tek dosyalık **`Byproc.exe`** (~3.50 MiB) dosyasını çalıştırın.
 2. **Hizmet Olarak Kur** düğmesine tıklayın (tek UAC onayı; PowerShell betiği gerekmez).
 3. `Byproc` çalışma dosyalarını `%ProgramFiles%\Byproc\` altına, varsayılan Discord kuralını `%ProgramData%\Byproc\config.toml` dosyasına yerleştirir, `ByprocService`'i başlatır ve Auto-Tune ile ağınıza uygun profili otomatik bulur.
 4. İşlem tamamlandıktan sonra **indirdiğiniz `Byproc.exe` dosyasını silebilirsiniz**. Ayarları tekrar açmak için `%ProgramFiles%\Byproc\Byproc.exe` dosyasını çalıştırabilirsiniz.
@@ -113,7 +114,7 @@ cargo test --workspace
 .\scripts\build-standalone.ps1
 ```
 
-Çıktı: `dist\Byproc.exe` (~3.49 MiB, `byproc-engine.exe` + `WinDivert.dll` + `WinDivert64.sys` gömülü tek dosya; `dist/` `.gitignore` altındadır).
+Çıktı: `dist\Byproc.exe` (~3.50 MiB, `byproc-engine.exe` + `WinDivert.dll` + `WinDivert64.sys` gömülü tek dosya; `dist/` `.gitignore` altındadır).
 
 Release öncesi canlı smoke test (Yönetici kabuğunda):
 
@@ -146,7 +147,7 @@ Yapılandırma örneği için [config.example.toml](config.example.toml) dosyas�
 
 ## Sorun Giderme
 
-- **Başka bir DPI aracıyla `WinDivert` çakışması (`os error 5`):** Sistemde farklı imzalı bir `WinDivert64.sys` (örn. SplitWire/GoodbyeDPI) yüklü ise önce eski aracı kapatıp sürücüyü durdurun (`sc.exe stop WinDivert && sc.exe delete WinDivert`).
+- **Başka bir DPI aracıyla `WinDivert` çakışması (`os error 5`):** Sistemde farklı imzalı bir `WinDivert64.sys` (örn. SplitWire/GoodbyeDPI) yüklü ise `Byproc.exe` içindeki **`Çakışmayı Çöz`** düğmesi çakışan DPI hizmetini ve sürücüyü tek tıkla temizler (CLI: `byproc-engine.exe --clean-driver-conflict`).
 - **`WinDivert.dll` / `WinDivert64.sys` yerleşimi:** `WinDivert.dll`, `.sys` dosyasını kendi klasöründe arar; dağıtımda ikisi `byproc-engine.exe` ile aynı klasörde (veya `--windivert-dir` ile verilen klasörde) bulunmalıdır.
 - **ISS'nizde çalışmadıysa:** `Byproc.exe` içindeki **Günlüğü Kopyala** düğmesine basıp [ISS Günlük Raporu](.github/ISSUE_TEMPLATE/isp-report.md) şablonuyla issue açabilirsiniz.
 
@@ -156,8 +157,8 @@ Yapılandırma örneği için [config.example.toml](config.example.toml) dosyas�
 
 - [x] **v0.1.0:** Süreç-bazlı DPI-bypass çekirdeği, Auto-Tune, Named Pipe IPC, SCM hizmeti (canlı doğrulandı).
 - [x] **v0.2.0 – v0.2.1:** Sessiz `ByprocService`, tek dosyalık `Byproc.exe`, canlı ilerleme + `DiagLog`, 19 adaylı çoklu hedef Auto-Tune, `NODATA`/`AAAA`/`HTTPS` DoH düzeltmesi ve büyük `ClientHello` koruması (Superonline & Türk Telekom doğrulandı).
-- [x] **v0.2.2 (mevcut):** Çalışma zamanı **Auto-Heal**, uygulama içi tek tık **Hizmeti Güncelle** ve otomatik `scripts/smoke-test.ps1`.
-- [ ] **Faz 3.7:** Ses/STUN için `udp_fake` Auto-Tune seçimi.
+- [x] **v0.2.2:** Çalışma zamanı **Auto-Heal**, uygulama içi tek tık **Hizmeti Güncelle** ve otomatik `scripts/smoke-test.ps1`.
+- [x] **v0.2.3 (mevcut):** Ses/WebRTC (`udp_fake`) **UDP/STUN Auto-Tune**, tek tık **`Çakışmayı Çöz`** (`--clean-driver-conflict`) ve 7 hazır şablonlu **`Hızlı Ekle ▾`** menüsü.
 - [ ] **Faz 4:** Uygulama bazında `SOCKS5` / `HTTP Proxy` / `WireGuard` akış yönlendirme (DPI ile aşılamayan IP engelleri için).
 
 ---

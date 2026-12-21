@@ -5,7 +5,9 @@
 //! (and its 100ms menu-event timer) is created **only** when the user enables
 //! "Sistem tepsisinde simge göster" (default: off — silent service mode).
 
-use crate::state::{make_exe_rule, UiPrefs, UiState};
+use crate::state::{
+    apply_preset_rule, make_exe_rule, quick_presets, DriverConflict, UiPrefs, UiState,
+};
 use crate::sys_ui::{
     copy_to_clipboard, open_folder, pick_exe_file, probe_byproc_service, probe_driver_conflict,
     probe_local_files, program_data_dir, run_engine_elevated, wide_nul,
@@ -18,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{debug, info};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, DeleteObject, COLOR_BTNFACE, DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY,
     FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
@@ -27,16 +29,17 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{EM_SCROLLCARET, EM_SETSEL, PBM_SETPOS, PBM_SETRANGE32};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    GetSystemMetrics, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow,
-    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, ES_AUTOVSCROLL,
-    ES_MULTILINE, ES_READONLY, IDC_ARROW, IDYES, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING,
-    LB_ERR, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MB_YESNO, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETFONT, WM_TIMER, WNDCLASSEXW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, GetWindowRect, KillTimer,
+    LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_READONLY, HMENU, IDC_ARROW, IDYES, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LB_ADDSTRING, LB_ERR,
+    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING,
+    MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
+    SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_DESTROY, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const SS_LEFT_STYLE: u32 = 0;
@@ -65,6 +68,8 @@ const ID_EDIT_LOG: i32 = 111;
 const ID_BTN_COPY_LOG: i32 = 112;
 const ID_BTN_OPEN_LOGS: i32 = 113;
 const ID_BTN_REFRESH_LOG: i32 = 114;
+const ID_BTN_CLEAN_CONFLICT: i32 = 115;
+const ID_BTN_RULE_PRESETS: i32 = 116;
 const ID_BTN_PICK_ADD: i32 = 201;
 const ID_BTN_PICK_CANCEL: i32 = 202;
 const ID_LIST_PICK: i32 = 203;
@@ -84,6 +89,7 @@ enum TrayMenuAction {
 struct WindowHandles {
     hwnd: HWND,
     lbl_warning: HWND,
+    btn_clean_conflict: HWND,
     lbl_status: HWND,
     lbl_metrics: HWND,
     btn_install: HWND,
@@ -96,6 +102,7 @@ struct WindowHandles {
     btn_rule_toggle: HWND,
     btn_rule_add_running: HWND,
     btn_rule_add_file: HWND,
+    btn_rule_presets: HWND,
     btn_rule_delete: HWND,
     edit_log: HWND,
     btn_copy_log: HWND,
@@ -121,6 +128,7 @@ impl Default for WindowHandles {
         Self {
             hwnd: std::ptr::null_mut(),
             lbl_warning: std::ptr::null_mut(),
+            btn_clean_conflict: std::ptr::null_mut(),
             lbl_status: std::ptr::null_mut(),
             lbl_metrics: std::ptr::null_mut(),
             btn_install: std::ptr::null_mut(),
@@ -133,6 +141,7 @@ impl Default for WindowHandles {
             btn_rule_toggle: std::ptr::null_mut(),
             btn_rule_add_running: std::ptr::null_mut(),
             btn_rule_add_file: std::ptr::null_mut(),
+            btn_rule_presets: std::ptr::null_mut(),
             btn_rule_delete: std::ptr::null_mut(),
             edit_log: std::ptr::null_mut(),
             btn_copy_log: std::ptr::null_mut(),
@@ -511,6 +520,31 @@ fn render_progress_and_logs(ui: &mut WindowHandles, snapshot: &UiState) {
     }
 }
 
+fn render_conflict_button(ui: &WindowHandles, snapshot: &UiState) {
+    let has_conflict = matches!(
+        snapshot.driver_conflict,
+        DriverConflict::ForeignDriver { .. }
+    );
+    if ui.btn_clean_conflict.is_null() {
+        return;
+    }
+    // SAFETY: valid child button HWND.
+    unsafe {
+        ShowWindow(
+            ui.btn_clean_conflict,
+            if has_conflict { SW_SHOW } else { SW_HIDE },
+        );
+    }
+    set_control_state(
+        ui.btn_clean_conflict,
+        if !ui.busy && has_conflict {
+            ControlState::Enabled
+        } else {
+            ControlState::Disabled
+        },
+    );
+}
+
 fn render(ctx: &AppContext) {
     let snapshot = lock_state(&ctx.state).clone();
     let mut ui = lock_ui(ctx);
@@ -518,6 +552,7 @@ fn render(ctx: &AppContext) {
 
     let warning = snapshot.warning_text();
     set_text(ui.lbl_warning, &warning);
+    render_conflict_button(&ui, &snapshot);
     set_text(ui.lbl_status, &format!("Durum: {}", snapshot.status_text()));
     let metrics = format!(
         "Değiştirilen: {} paket   |   Engellenen QUIC: {}   |   Gönderim Hatası: {}",
@@ -583,6 +618,7 @@ fn render(ctx: &AppContext) {
     set_control_state(ui.btn_rule_toggle, connected_on);
     set_control_state(ui.btn_rule_add_running, connected_on);
     set_control_state(ui.btn_rule_add_file, connected_on);
+    set_control_state(ui.btn_rule_presets, connected_on);
     set_control_state(ui.btn_rule_delete, connected_on);
 
     // Preserve current selection while rebuilding listbox.
@@ -913,8 +949,109 @@ fn handle_install_click(ctx: &'static AppContext) {
     }
 }
 
+struct MenuGuard(HMENU);
+
+impl Drop for MenuGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: menu handle owned exclusively by this guard.
+            unsafe {
+                DestroyMenu(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+fn open_presets_menu(ctx: &'static AppContext) {
+    let presets = quick_presets();
+    let (hwnd, btn_hwnd, existing_ids) = {
+        let ui = lock_ui(ctx);
+        let s = lock_state(&ctx.state);
+        let ids: Vec<String> = s.config.rules.iter().map(|r| r.id.clone()).collect();
+        (ui.hwnd, ui.btn_rule_presets, ids)
+    };
+    // SAFETY: creates a new popup menu owned by MenuGuard.
+    let raw = unsafe { CreatePopupMenu() };
+    if raw.is_null() {
+        return;
+    }
+    let menu = MenuGuard(raw);
+    for (idx, preset) in presets.iter().enumerate() {
+        let already = existing_ids.iter().any(|id| id == preset.id);
+        let text = if already {
+            wide_nul(&format!("{} (ekli)", preset.label))
+        } else {
+            wide_nul(preset.label)
+        };
+        let flags = if already {
+            MF_STRING | MF_CHECKED | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        let item_id = idx + 1;
+        // SAFETY: menu is valid; text is NUL-terminated.
+        unsafe {
+            AppendMenuW(menu.0, flags, item_id, text.as_ptr());
+        }
+    }
+    // SAFETY: RECT is POD.
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    // SAFETY: valid button HWND and live local rect.
+    unsafe {
+        GetWindowRect(btn_hwnd, &raw mut rect);
+    }
+    // SAFETY: modal popup anchored to button bottom-left; returns chosen id.
+    let chosen = unsafe {
+        TrackPopupMenu(
+            menu.0,
+            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+            rect.left,
+            rect.bottom,
+            0,
+            hwnd,
+            std::ptr::null(),
+        )
+    };
+    if chosen > 0 {
+        if let Ok(idx) = usize::try_from(chosen - 1) {
+            if let Some(preset) = presets.get(idx) {
+                let mut config = lock_state(&ctx.state).config.clone();
+                if apply_preset_rule(&mut config, preset) {
+                    let _ = ctx.cmd_tx.send(TrayCommand::SetRules(config));
+                }
+            }
+        }
+    }
+}
+
+fn handle_clean_conflict_click(ctx: &'static AppContext) {
+    let hwnd = lock_ui(ctx).hwnd;
+    let body = wide_nul(
+        "Farklı imzalı WinDivert sürücüsü / çakışan DPI hizmeti (GoodbyeDPI / SplitWire) durdurulup temizlensin mi?\n\nSistem DNS veya proxy ayarlarınıza dokunulmaz.",
+    );
+    let title = wide_nul("Sürücü Çakışmasını Çöz");
+    // SAFETY: modal confirmation dialog.
+    let ans = unsafe {
+        MessageBoxW(
+            hwnd,
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONWARNING,
+        )
+    };
+    if ans == IDYES {
+        spawn_service_op(
+            ctx,
+            "--clean-driver-conflict",
+            "Çakışan sürücü temizlendi. Şimdi Hizmeti Kur / Başlat düğmesine tıklayabilirsiniz.",
+        );
+    }
+}
+
 fn handle_command(ctx: &'static AppContext, id: i32, notify_code: u16) {
     match id {
+        ID_BTN_CLEAN_CONFLICT => handle_clean_conflict_click(ctx),
         ID_BTN_INSTALL => handle_install_click(ctx),
         ID_BTN_UNINSTALL => {
             let hwnd = lock_ui(ctx).hwnd;
@@ -974,6 +1111,7 @@ fn handle_command(ctx: &'static AppContext, id: i32, notify_code: u16) {
                 add_rule_for_exe(ctx, exe_name);
             }
         }
+        ID_BTN_RULE_PRESETS => open_presets_menu(ctx),
         ID_CHK_TRAY => {
             let checked = {
                 let ui = lock_ui(ctx);
@@ -1259,15 +1397,15 @@ fn build_main_rules_section(hwnd: HWND, inst: HINSTANCE, font: HFONT, ui: &mut W
         hwnd,
         inst,
         "Aç / Kapat",
-        (16, 322, 100, 28),
+        (16, 322, 86, 28),
         ID_BTN_RULE_TOGGLE,
         font,
     );
     ui.btn_rule_add_running = add_button(
         hwnd,
         inst,
-        "+ Çalışan Uygulama",
-        (124, 322, 152, 28),
+        "+ Çalışan",
+        (108, 322, 102, 28),
         ID_BTN_RULE_ADD_RUNNING,
         font,
     );
@@ -1275,15 +1413,23 @@ fn build_main_rules_section(hwnd: HWND, inst: HINSTANCE, font: HFONT, ui: &mut W
         hwnd,
         inst,
         ".exe Seç...",
-        (284, 322, 104, 28),
+        (216, 322, 92, 28),
         ID_BTN_RULE_ADD_FILE,
+        font,
+    );
+    ui.btn_rule_presets = add_button(
+        hwnd,
+        inst,
+        "Hızlı Ekle ▾",
+        (314, 322, 106, 28),
+        ID_BTN_RULE_PRESETS,
         font,
     );
     ui.btn_rule_delete = add_button(
         hwnd,
         inst,
         "Sil",
-        (396, 322, 72, 28),
+        (426, 322, 62, 28),
         ID_BTN_RULE_DELETE,
         font,
     );
@@ -1345,12 +1491,27 @@ fn build_log_section(
     );
 }
 
-fn build_main_controls(hwnd: HWND, inst: HINSTANCE, ui: &mut WindowHandles) {
-    let font_normal = make_font(-13, FW_NORMAL.cast_signed());
-    let font_bold = make_font(-14, FW_SEMIBOLD.cast_signed());
-    let font_mono = make_font_face("Consolas", -12, FW_NORMAL.cast_signed());
-
-    ui.lbl_warning = add_label(hwnd, inst, "", (16, 8, 532, 24), font_normal);
+fn build_top_bar(
+    hwnd: HWND,
+    inst: HINSTANCE,
+    font_normal: HFONT,
+    font_bold: HFONT,
+    ui: &mut WindowHandles,
+) {
+    ui.lbl_warning = add_label(hwnd, inst, "", (16, 8, 412, 24), font_normal);
+    ui.btn_clean_conflict = add_button(
+        hwnd,
+        inst,
+        "Çakışmayı Çöz",
+        (434, 5, 114, 24),
+        ID_BTN_CLEAN_CONFLICT,
+        font_normal,
+    );
+    // Hidden until a foreign WinDivert driver conflict is detected.
+    // SAFETY: valid child button HWND created above.
+    unsafe {
+        ShowWindow(ui.btn_clean_conflict, SW_HIDE);
+    }
     ui.lbl_status = add_label(
         hwnd,
         inst,
@@ -1358,6 +1519,14 @@ fn build_main_controls(hwnd: HWND, inst: HINSTANCE, ui: &mut WindowHandles) {
         (16, 34, 532, 22),
         font_bold,
     );
+}
+
+fn build_main_controls(hwnd: HWND, inst: HINSTANCE, ui: &mut WindowHandles) {
+    let font_normal = make_font(-13, FW_NORMAL.cast_signed());
+    let font_bold = make_font(-14, FW_SEMIBOLD.cast_signed());
+    let font_mono = make_font_face("Consolas", -12, FW_NORMAL.cast_signed());
+
+    build_top_bar(hwnd, inst, font_normal, font_bold, ui);
     ui.lbl_metrics = add_label(
         hwnd,
         inst,
