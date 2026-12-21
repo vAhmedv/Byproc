@@ -256,14 +256,16 @@ impl WindowsProcessTracker {
             // Skip the per-process queries when the cached identity still
             // matches the Toolhelp name (the common case on refresh).
             let details = match cached {
-                Some(c) if c.snapshot.exe_name == entry.exe_name => sys::ProcessDetails {
-                    path: if c.snapshot.exe_path.as_os_str().is_empty() {
-                        None
-                    } else {
-                        Some(c.snapshot.exe_path.to_string_lossy().into_owned())
-                    },
-                    creation_ticks: c.creation_ticks,
-                },
+                Some(c) if c.snapshot.exe_name == entry.exe_name && c.creation_ticks.is_some() => {
+                    sys::ProcessDetails {
+                        path: if c.snapshot.exe_path.as_os_str().is_empty() {
+                            None
+                        } else {
+                            Some(c.snapshot.exe_path.to_string_lossy().into_owned())
+                        },
+                        creation_ticks: c.creation_ticks,
+                    }
+                }
                 _ => sys::query_process_details(entry.pid),
             };
             let same_identity = match (cached, details.creation_ticks) {
@@ -304,9 +306,9 @@ impl WindowsProcessTracker {
     /// queries only (no full snapshot). Inserts every visited process into
     /// the cache and returns the snapshot for `pid`.
     fn fast_insert_chain(&self, pid: u32) -> Option<ProcessSnapshot> {
-        let (first, mut parent) = {
-            let (snap, parent, _creation) = sys::query_single_process(pid)?;
-            (snap, parent)
+        let (first, mut parent, first_creation) = {
+            let (snap, parent, creation) = sys::query_single_process(pid)?;
+            (snap, parent, creation)
         };
         let mut seen: HashSet<u32> = HashSet::from([pid]);
         {
@@ -315,7 +317,7 @@ impl WindowsProcessTracker {
                 pid,
                 CachedProcess {
                     snapshot: first.clone(),
-                    creation_ticks: None,
+                    creation_ticks: first_creation,
                 },
             );
         }
@@ -323,7 +325,7 @@ impl WindowsProcessTracker {
             if !seen.insert(parent_pid) {
                 break;
             }
-            let Some((snap, grandparent, _creation)) = sys::query_single_process(parent_pid) else {
+            let Some((snap, grandparent, creation)) = sys::query_single_process(parent_pid) else {
                 break;
             };
             parent = grandparent;
@@ -332,7 +334,7 @@ impl WindowsProcessTracker {
                 parent_pid,
                 CachedProcess {
                     snapshot: snap,
-                    creation_ticks: None,
+                    creation_ticks: creation,
                 },
             );
         }

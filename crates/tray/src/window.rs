@@ -691,6 +691,16 @@ fn spawn_service_op(ctx: &'static AppContext, arg: &'static str, ok_msg: &'stati
                     }
                     Err(e) => Err(e),
                 }
+            } else if crate::bundle::IS_STANDALONE && arg == "--clean-driver-conflict" {
+                match crate::bundle::extract_to_temp() {
+                    Ok(extracted) => {
+                        let outcome = run_engine_elevated(&extracted.engine_exe, arg, hwnd)
+                            .map(|()| ok_msg.to_string());
+                        drop(extracted); // removes temp folder immediately
+                        outcome
+                    }
+                    Err(e) => Err(e),
+                }
             } else if crate::bundle::IS_STANDALONE && arg == "--uninstall-service" {
                 let pf_engine = crate::sys_ui::program_files_dir().join("byproc-engine.exe");
                 if pf_engine.exists() {

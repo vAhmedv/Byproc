@@ -14,7 +14,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+    CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -404,6 +404,10 @@ pub fn copy_to_clipboard(hwnd: HWND, text: &str) -> Result<(), String> {
     // SAFETY: hmem returned non-null by GlobalAlloc above.
     let dst = unsafe { GlobalLock(hmem) };
     if dst.is_null() {
+        // SAFETY: Windows did not take ownership; free the failed allocation.
+        unsafe {
+            let _ = GlobalFree(hmem);
+        }
         return Err("Pano belleği kilitlenemedi.".to_string());
     }
     // SAFETY: `dst` points to `byte_len` writable bytes; `wide` holds `byte_len` bytes.
@@ -417,6 +421,10 @@ pub fn copy_to_clipboard(hwnd: HWND, text: &str) -> Result<(), String> {
     // SAFETY: on success Windows takes ownership of `hmem`.
     let set = unsafe { SetClipboardData(CF_UNICODETEXT, hmem) };
     if set.is_null() {
+        // SAFETY: SetClipboardData failed, so caller still owns `hmem`.
+        unsafe {
+            let _ = GlobalFree(hmem);
+        }
         return Err("Panoya kopyalanamadı.".to_string());
     }
     Ok(())

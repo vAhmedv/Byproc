@@ -170,11 +170,17 @@ impl EngineClient {
             }
             Ok(_) => match decode_response(&response_line) {
                 Ok(resp) if resp.id == id => Ok(resp.response),
-                Ok(resp) => Err(format!(
-                    "response id mismatch: expected {id}, got {}",
-                    resp.id
-                )),
-                Err(e) => Err(format!("malformed response: {e}")),
+                Ok(resp) => {
+                    self.disconnect();
+                    Err(format!(
+                        "response id mismatch: expected {id}, got {}",
+                        resp.id
+                    ))
+                }
+                Err(e) => {
+                    self.disconnect();
+                    Err(format!("malformed response: {e}"))
+                }
             },
             Err(e) => {
                 self.disconnect();
