@@ -63,8 +63,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_MEASUREITEM, WM_MOUSEMOVE, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPED,
-    WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 pub const MAIN_WINDOW_CLASS: &str = "ByprocMainWindow";
@@ -482,11 +482,47 @@ fn set_control_state(hwnd: HWND, state: ControlState) {
 
 fn move_ctl(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     if !hwnd.is_null() {
+        // Defer repainting until after `ui` mutex is released so synchronous
+        // WM_DRAWITEM calls never hit `try_lock() -> Err` and leave buttons sliced.
         // SAFETY: valid child control HWND; repositions inside parent client area.
         unsafe {
-            MoveWindow(hwnd, x, y, w.max(0), h.max(0), 1);
+            MoveWindow(hwnd, x, y, w.max(0), h.max(0), 0);
         }
     }
+}
+
+fn repaint_children(ctls: &[HWND]) {
+    for &ctl in ctls {
+        if !ctl.is_null() {
+            // SAFETY: valid child control HWND; queued repaint outside `ui` mutex.
+            unsafe {
+                InvalidateRect(ctl, std::ptr::null(), 1);
+            }
+        }
+    }
+}
+
+fn collect_layout_children(ui: &WindowHandles) -> [HWND; 18] {
+    [
+        ui.btn_clean_conflict,
+        ui.btn_install,
+        ui.btn_uninstall,
+        ui.btn_toggle,
+        ui.btn_autotune,
+        ui.list_rules,
+        ui.btn_rule_toggle,
+        ui.btn_rule_children,
+        ui.btn_rule_tune,
+        ui.btn_rule_add_running,
+        ui.btn_rule_add_file,
+        ui.btn_rule_presets,
+        ui.btn_rule_delete,
+        ui.edit_log,
+        ui.chk_autoscroll,
+        ui.btn_copy_log,
+        ui.btn_open_logs,
+        ui.btn_refresh_log,
+    ]
 }
 
 fn invalidate_all(hwnd: HWND) {
@@ -529,7 +565,7 @@ fn add_child(parent: HWND, inst: HINSTANCE, spec: ChildSpec<'_>) -> HWND {
             0,
             class_wide.as_ptr(),
             text_wide.as_ptr(),
-            WS_CHILD | WS_VISIBLE | spec.style,
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | spec.style,
             0,
             0,
             10,
@@ -1508,6 +1544,7 @@ fn render(ctx: &AppContext) {
 
     let (tone, _) = snapshot.warning_banner();
     let show_banner = tone != BannerTone::None;
+    let mut layout_changed = false;
     if show_banner != ui.layout.show_banner {
         let cw = ui.layout.client_w;
         let ch = ui.layout.client_h;
@@ -1518,6 +1555,7 @@ fn render(ctx: &AppContext) {
                 BannerMode::Hidden
             };
             compute_layout(&mut ui, cw, ch, mode);
+            layout_changed = true;
         }
     }
 
@@ -1569,8 +1607,14 @@ fn render(ctx: &AppContext) {
 
     sync_tray(&mut ui, &snapshot);
     let main_hwnd = ui.hwnd;
+    let chk_tray = ui.chk_tray;
+    let to_repaint = layout_changed.then(|| collect_layout_children(&ui));
     drop(ui);
     invalidate_all(main_hwnd);
+    if let Some(ctls) = to_repaint {
+        repaint_children(&ctls);
+        repaint_children(&[chk_tray]);
+    }
 }
 
 fn spawn_service_op(ctx: &'static AppContext, arg: &'static str, ok_msg: &'static str) {
@@ -2420,14 +2464,23 @@ fn handle_dpi_changed(c: &AppContext, hwnd: HWND, new_dpi: u32, lparam: LPARAM) 
         } else {
             BannerMode::Shown
         };
-        if let Ok(mut ui) = c.ui.try_lock() {
+        let (ctls, chk_tray) = if let Ok(mut ui) = c.ui.try_lock() {
             let cw = ui.layout.client_w;
             let ch = ui.layout.client_h;
             if cw > 0 && ch > 0 {
                 compute_layout(&mut ui, cw, ch, banner);
+                (Some(collect_layout_children(&ui)), ui.chk_tray)
+            } else {
+                (None, std::ptr::null_mut())
             }
-        }
+        } else {
+            (None, std::ptr::null_mut())
+        };
         invalidate_all(hwnd);
+        if let Some(list) = ctls {
+            repaint_children(&list);
+            repaint_children(&[chk_tray]);
+        }
     }
 }
 
@@ -2547,10 +2600,17 @@ fn handle_resize(c: &AppContext, hwnd: HWND, lparam: LPARAM) {
         } else {
             BannerMode::Shown
         };
-        if let Ok(mut ui) = c.ui.try_lock() {
+        let (ctls, chk_tray) = if let Ok(mut ui) = c.ui.try_lock() {
             compute_layout(&mut ui, cw, ch, banner);
-        }
+            (Some(collect_layout_children(&ui)), ui.chk_tray)
+        } else {
+            (None, std::ptr::null_mut())
+        };
         invalidate_all(hwnd);
+        if let Some(list) = ctls {
+            repaint_children(&list);
+            repaint_children(&[chk_tray]);
+        }
     }
 }
 

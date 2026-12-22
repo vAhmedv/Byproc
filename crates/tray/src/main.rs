@@ -351,8 +351,8 @@ fn poll_loop(
     hwnd_slot: Arc<std::sync::atomic::AtomicUsize>,
     visible_flag: Arc<AtomicBool>,
 ) {
+    let mut last_notified_version = 0u64;
     loop {
-        let hwnd_addr = hwnd_slot.load(Ordering::Relaxed);
         let local_files = sys_ui::probe_local_files();
         let driver_conflict = sys_ui::probe_driver_conflict(&local_files);
         let service = sys_ui::probe_byproc_service();
@@ -368,7 +368,11 @@ fn poll_loop(
                 slot.merge_poll(&next)
             };
             if changed {
-                window::notify_refresh(hwnd_addr);
+                let hwnd_now = hwnd_slot.load(Ordering::Relaxed);
+                if hwnd_now != 0 {
+                    last_notified_version = window::lock_state(&state).version;
+                    window::notify_refresh(hwnd_now);
+                }
             }
             if !client.connect_once(Duration::from_millis(200)) {
                 let wait = client.next_backoff();
@@ -379,15 +383,25 @@ fn poll_loop(
             info!("connected to ByprocService IPC pipe");
         }
 
-        execute_pending(&mut client, &state, &commands, hwnd_addr);
+        // Read `hwnd_slot` freshly right before notifying so an early connect
+        // that finishes during window creation never drops the first refresh.
+        execute_pending(
+            &mut client,
+            &state,
+            &commands,
+            hwnd_slot.load(Ordering::Relaxed),
+        );
         if !client.is_connected() {
             continue;
         }
 
         match refresh_from_engine(&mut client, &state) {
-            Ok(changed) => {
-                if changed {
-                    window::notify_refresh(hwnd_addr);
+            Ok(_changed) => {
+                let hwnd_now = hwnd_slot.load(Ordering::Relaxed);
+                let cur_ver = window::lock_state(&state).version;
+                if hwnd_now != 0 && cur_ver != last_notified_version {
+                    last_notified_version = cur_ver;
+                    window::notify_refresh(hwnd_now);
                 }
             }
             Err(e) => {
@@ -396,7 +410,11 @@ fn poll_loop(
                 let mut slot = window::lock_state(&state);
                 slot.clear_disconnected();
                 slot.version += 1;
-                window::notify_refresh(hwnd_addr);
+                let hwnd_now = hwnd_slot.load(Ordering::Relaxed);
+                if hwnd_now != 0 {
+                    last_notified_version = slot.version;
+                    window::notify_refresh(hwnd_now);
+                }
             }
         }
 

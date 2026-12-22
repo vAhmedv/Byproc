@@ -162,7 +162,8 @@ Yapılandırma örneği: [config.example.toml](config.example.toml) (`%APPDATA%\
 - [x] **v0.2.0 – v0.2.1:** Sessiz `ByprocService`, tek dosyalık `Byproc.exe`, canlı ilerleme + `DiagLog`, çoklu hedef Auto-Tune, `NODATA`/`AAAA`/`HTTPS` DoH düzeltmesi.
 - [x] **v0.2.2:** Çalışma zamanı **Auto-Heal**, tek tık **Hizmeti Güncelle**, `scripts/smoke-test.ps1`.
 - [x] **v0.2.3 – v0.2.4:** Ses/WebRTC (`udp_fake`) Auto-Tune, **`Çakışmayı Çöz`**, hazır şablonlar ve kapsamlı kod denetimi düzeltmeleri.
-- [x] **v0.2.5 (mevcut):** Yenilenmiş DPI-duyarlı native Win32 arayüz, 20 adaylı Auto-Tune + Smart TTL, dönen zararsız sahte SNI havuzu + TLS `Random`, `badack`/`wsize`/`hostcase`, kural bazlı Auto-Tune (`Tara`), IPv6 DoH yedekleri ve iki tur kapsamlı bug taraması düzeltmeleri.
+- [x] **v0.2.5:** Yenilenmiş DPI-duyarlı native Win32 arayüz, 20 adaylı Auto-Tune + Smart TTL, dönen zararsız sahte SNI havuzu + TLS `Random`, `badack`/`wsize`/`hostcase`, kural bazlı Auto-Tune (`Tara`), IPv6 DoH yedekleri ve kapsamlı bug taraması düzeltmeleri.
+- [x] **v0.2.6 (mevcut):** `Hizmeti Güncelle` / yeniden boyutlandırma sırasında kural düğmelerinin kesilmesini önleyen `WS_CLIPSIBLINGS` + kilit dışı yeniden boyama düzeltmesi ve açılış `hwnd_slot` yarış koşulu (`last_notified_version`) düzeltmesi.
 - [ ] **Faz 4:** Uygulama bazında `SOCKS5` / `HTTP Proxy` / `WireGuard` akış yönlendirme (DPI ile aşılamayan IP engelleri için).
 
 ---
