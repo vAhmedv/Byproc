@@ -26,13 +26,13 @@
   <a href="https://github.com/vAhmedv/Byproc/releases/latest"><img src="https://img.shields.io/github/v/release/vAhmedv/Byproc?style=flat-square&label=release&color=2563EB" alt="Release"></a>
   <a href="#tech-stack"><img src="https://img.shields.io/badge/Rust-pure%20std%20%2B%20Win32-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Written in Rust"></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64"></a>
-  <a href="https://github.com/vAhmedv/Byproc/releases/latest"><img src="https://img.shields.io/badge/size-3.56%20MiB%20single%20file-059669?style=flat-square" alt="Binary size"></a>
-  <a href="#build-from-source"><img src="https://img.shields.io/badge/tests-124%2F124%20passing-16A34A?style=flat-square" alt="Tests"></a>
+  <a href="https://github.com/vAhmedv/Byproc/releases/latest"><img src="https://img.shields.io/badge/size-3.63%20MiB%20single%20file-059669?style=flat-square" alt="Binary size"></a>
+  <a href="#build-from-source"><img src="https://img.shields.io/badge/tests-126%2F126%20passing-16A34A?style=flat-square" alt="Tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License"></a>
 </p>
 
-<img src="docs/assets/byproc-ui.png" alt="Byproc v0.2.6 Management UI" width="720">
-<p><em>Byproc v0.2.6 — pure Rust + native Win32 UI, no Electron or WebView2.</em></p>
+<img src="docs/assets/byproc-ui.png" alt="Byproc v0.2.7 Management UI" width="720">
+<p><em>Byproc v0.2.7 — pure Rust + native Win32 UI, no Electron or WebView2.</em></p>
 
 </div>
 
@@ -46,12 +46,12 @@
 | Metric | Value |
 |---|---|
 | **Language & Runtime** | **100% Pure Rust** (`std::thread` + minimal `windows-sys`) |
-| **Package Size** | **`3.56 MiB`** single-file portable `Byproc.exe` |
+| **Package Size** | **`3.63 MiB`** single-file portable `Byproc.exe` |
 | **Idle Footprint** | **0% CPU** (`GetMessageW` blocking loop, tray icon off by default) |
 | **Games / Unlisted Apps** | **Zero touch** (kernel fast-path, never diverted to userspace) |
 | **Driver Footprint When Stopped** | **`sc.exe query WinDivert == 1060`** (anti-cheat friendly) |
 | **Auto-Tune Ladder** | **20 candidates** + **Smart TTL** calibration + multi-target confirmation |
-| **Test Suite** | **`124 / 124`** unit & integration tests, **0 clippy warnings** |
+| **Test Suite** | **`126 / 126`** unit & integration tests, **0 clippy warnings** |
 
 ---
 
@@ -93,7 +93,7 @@ Byproc is built end-to-end in **Rust** for safety, tiny binary size, and zero ru
 | **Edits Windows DNS / Registry / `hosts`** | ✅ **Never** | ❌ Changes routes/DNS | ❌ Often changes system DNS |
 | **Automatic ISP profiling (Auto-Tune)** | ✅ **20 candidates + Smart TTL** | — | ❌ Manual `.bat` trial-and-error |
 | **Mid-session Auto-Heal** | ✅ **Yes** | — | ❌ No |
-| **Package size** | 🚀 **`3.56 MiB` (Rust)** | 📦 50–150+ MB | 📦 Multiple files + `.bat` |
+| **Package size** | 🚀 **`3.63 MiB` (Rust)** | 📦 50–150+ MB | 📦 Multiple files + `.bat` |
 
 ---
 
@@ -157,7 +157,7 @@ More details: [ARCHITECTURE.md](ARCHITECTURE.md) · Contributor rules: [AGENTS.m
 # 1. Fetch SHA256-pinned WinDivert 2.2.2-A binaries (git-ignored)
 .\scripts\fetch-windivert.ps1
 
-# 2. Verify format, lints, and all 124 tests
+# 2. Verify format, lints, and all 126 tests
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -173,7 +173,7 @@ cargo test --workspace
 
 ## Roadmap
 
-- [x] **v0.1.0 – v0.2.6:** Per-process DPI-bypass engine, silent service, single-file pure-Rust native Win32 UI, 20-candidate Auto-Tune + Smart TTL, `AutoDoh`, `udp_fake`, Auto-Heal, conflict cleanup, and in-app updates.
+- [x] **v0.1.0 – v0.2.7:** Per-process DPI-bypass engine, silent service, single-file pure-Rust native Win32 UI with embedded broken-chain icon, 20-candidate Auto-Tune + Smart TTL, `AutoDoh`, `udp_fake`, Auto-Heal, conflict cleanup, and in-app updates.
 - [ ] **Phase 4:** Per-app `SOCKS5` / `HTTP Proxy` / `WireGuard` tunneling (for TCP/IP-level blocks).
 
 ---

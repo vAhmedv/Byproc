@@ -9,8 +9,18 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, HGDIOBJ, NULL_PEN, PS_SOLID,
     TRANSPARENT,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIcon, DestroyIcon, HICON};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateIcon, DestroyIcon, DrawIconEx, LoadImageW, DI_NORMAL, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
+    LR_SHARED,
+};
+
+/// Win32 resource ID embedded into `Byproc.exe` by `build.rs`.
+pub const APP_ICON_RESOURCE_ID: usize = 1;
+
+/// Exact 32×32 RGBA render of `docs/assets/byproc-logo.svg` for tray & fallback icons.
+const BRAND_ICON_32_RGBA: &[u8; 32 * 32 * 4] = include_bytes!("../assets/byproc-logo-32.rgba");
 
 /// Convert RGB bytes to Win32 `COLORREF` (`0x00BB_GGRR`).
 #[expect(
@@ -741,62 +751,119 @@ pub fn draw_brand_badge(hdc: HDC, rect: &RECT, accent: COLORREF, dpi: u32) {
     draw_round_rect(hdc, &bot_r, r, COL_CARD, None);
 }
 
-/// Build RGBA pixels for a crisp rounded Byproc shield icon (titlebar + tray).
-pub fn build_app_icon_rgba(size: u32, accent: [u8; 4]) -> Vec<u8> {
-    let dim = usize::try_from(size).unwrap_or(32);
-    let mut rgba = vec![0u8; dim * dim * 4];
-    let sz_i = i32::try_from(size).unwrap_or(32);
-    let pad = (sz_i * 6) / 100;
-    let rad = (sz_i * 24) / 100;
-    let max_in = sz_i - pad - rad;
+/// Paint the embedded Byproc logo icon inside `rect`, falling back to a simple
+/// vector badge if the `.ico` resource was not embedded during build.
+pub fn draw_brand_icon(hdc: HDC, rect: &RECT, hicon: HICON, fallback: COLORREF, dpi: u32) {
+    let w = (rect.right - rect.left).max(1);
+    let h = (rect.bottom - rect.top).max(1);
+    if !hicon.is_null() {
+        // SAFETY: hdc is valid, hicon is owned and live during WM_PAINT.
+        let ok = unsafe {
+            DrawIconEx(
+                hdc,
+                rect.left,
+                rect.top,
+                hicon,
+                w,
+                h,
+                0,
+                std::ptr::null_mut(),
+                DI_NORMAL,
+            )
+        };
+        if ok != 0 {
+            return;
+        }
+    }
+    draw_brand_badge(hdc, rect, fallback, dpi);
+}
 
-    for y in 0..sz_i {
-        for x in 0..sz_i {
-            // Signed-distance test for rounded square in integer pixel space.
-            let dx = if x < pad + rad {
-                (pad + rad) - x
-            } else if x >= max_in {
-                x - max_in + 1
-            } else {
-                0
-            };
-            let dy = if y < pad + rad {
-                (pad + rad) - y
-            } else if y >= max_in {
-                y - max_in + 1
-            } else {
-                0
-            };
-            if x < pad || x >= sz_i - pad || y < pad || y >= sz_i - pad {
+/// Ownership mode for `load_exe_icon`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconOwnership {
+    /// Caller owns the returned `HICON` and must call `destroy_hicon`.
+    Owned,
+    /// OS owns the returned `HICON` (`LR_SHARED`); caller must not destroy it.
+    Shared,
+}
+
+/// Load the embedded `byproc.ico` resource ID `1` from the running executable.
+pub fn load_exe_icon(size: i32, ownership: IconOwnership) -> HICON {
+    let clamped = size.max(16);
+    let flags = match ownership {
+        IconOwnership::Shared => LR_SHARED | LR_DEFAULTCOLOR,
+        IconOwnership::Owned => LR_DEFAULTCOLOR,
+    };
+    // SAFETY: NULL returns the handle to the current executable module.
+    let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+    if hinst.is_null() {
+        return std::ptr::null_mut();
+    }
+    let res_ptr: *const u16 = std::ptr::without_provenance(APP_ICON_RESOURCE_ID);
+    // SAFETY: resource ID 1 is embedded as `ICON` by `build.rs` when available;
+    // returns NULL cleanly otherwise.
+    let handle = unsafe { LoadImageW(hinst, res_ptr, IMAGE_ICON, clamped, clamped, flags) };
+    handle.cast()
+}
+
+/// Stamp a small crisp bottom-right circular status indicator dot onto an RGBA icon.
+fn overlay_status_dot(rgba: &mut [u8], size: usize, color: [u8; 4]) {
+    let r = (size * 20) / 100;
+    let ring = r + (size / 18).max(1);
+    let cx = size.saturating_sub(ring + 1);
+    let cy = size.saturating_sub(ring + 1);
+    let r_sq = r * r;
+    let ring_sq = ring * ring;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x.abs_diff(cx);
+            let dy = y.abs_diff(cy);
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq > ring_sq {
                 continue;
             }
-            if dx > 0 && dy > 0 && dx * dx + dy * dy > rad * rad {
+            let idx = (y * size + x) * 4;
+            if idx + 4 > rgba.len() {
                 continue;
             }
-            let nx = (x * 100) / sz_i.max(1);
-            let ny = (y * 100) / sz_i.max(1);
-            let top_bar = (20..=80).contains(&nx) && (31..=45).contains(&ny);
-            let bot_left = (20..=46).contains(&nx) && (55..=69).contains(&ny);
-            let bot_right = (54..=80).contains(&nx) && (55..=69).contains(&ny);
-            let px = if top_bar || bot_right {
-                [255, 255, 255, 255]
-            } else if bot_left {
-                [203, 224, 255, 255]
+            if dist_sq <= r_sq {
+                rgba[idx..idx + 4].copy_from_slice(&color);
             } else {
-                accent
-            };
-            let idx = (usize::try_from(y).unwrap_or(0) * dim + usize::try_from(x).unwrap_or(0)) * 4;
-            if idx + 4 <= rgba.len() {
-                rgba[idx..idx + 4].copy_from_slice(&px);
+                // Dark border ring separates the dot cleanly from copper/white pixels.
+                rgba[idx..idx + 4].copy_from_slice(&[15, 23, 42, 255]);
             }
         }
+    }
+}
+
+/// Build RGBA pixels from the exact chosen broken-chain logo (`byproc-logo.svg`),
+/// optionally stamped with a subtle corner status dot for the system tray icon.
+pub fn build_app_icon_rgba(size: u32, status_dot: Option<[u8; 4]>) -> Vec<u8> {
+    let dim = usize::try_from(size).unwrap_or(32).max(1);
+    let mut rgba = if dim == 32 {
+        BRAND_ICON_32_RGBA.to_vec()
+    } else {
+        let mut out = vec![0u8; dim * dim * 4];
+        for y in 0..dim {
+            let sy = (y * 32) / dim;
+            for x in 0..dim {
+                let sx = (x * 32) / dim;
+                let sidx = (sy * 32 + sx) * 4;
+                let didx = (y * dim + x) * 4;
+                out[didx..didx + 4].copy_from_slice(&BRAND_ICON_32_RGBA[sidx..sidx + 4]);
+            }
+        }
+        out
+    };
+    if let Some(dot_color) = status_dot {
+        overlay_status_dot(&mut rgba, dim, dot_color);
     }
     rgba
 }
 
 /// Convert RGBA pixels to a Win32 `HICON` (caller must call `DestroyIcon`).
-pub fn create_hicon_from_rgba(size: u32, accent: [u8; 4]) -> HICON {
-    let rgba = build_app_icon_rgba(size, accent);
+pub fn create_hicon_from_rgba(size: u32, status_dot: Option<[u8; 4]>) -> HICON {
+    let rgba = build_app_icon_rgba(size, status_dot);
     let dim = usize::try_from(size).unwrap_or(32);
     let mut xor_bgra = Vec::with_capacity(dim * dim * 4);
     for chunk in rgba.as_chunks::<4>().0 {
@@ -832,9 +899,50 @@ pub fn create_hicon_from_rgba(size: u32, accent: [u8; 4]) -> HICON {
 
 pub fn destroy_hicon(icon: HICON) {
     if !icon.is_null() {
-        // SAFETY: icon created by `create_hicon_from_rgba`.
+        // SAFETY: icon created by `create_hicon_from_rgba` or non-shared `load_exe_icon`.
         unsafe {
             DestroyIcon(icon);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_app_icon_rgba, create_hicon_from_rgba, destroy_hicon};
+
+    #[test]
+    fn brand_icon_has_transparent_corners_and_opaque_copper_body() {
+        let rgba = build_app_icon_rgba(32, None);
+        assert_eq!(rgba.len(), 32 * 32 * 4, "32x32 RGBA buffer size mismatch");
+        assert_eq!(rgba[3], 0, "top-left corner must stay transparent");
+        let center = (16 * 32 + 16) * 4;
+        assert_eq!(rgba[center + 3], 255, "center pixel must be opaque");
+        // Orange-copper body must dominate red over blue.
+        let body = (6 * 32 + 16) * 4;
+        assert!(
+            rgba[body] > rgba[body + 2],
+            "body should be warm rust-copper (R > B)"
+        );
+    }
+
+    #[test]
+    fn tray_status_dot_modifies_only_corner() {
+        let base = build_app_icon_rgba(32, None);
+        let dot_color = [16, 185, 129, 255];
+        let dotted = build_app_icon_rgba(32, Some(dot_color));
+        assert_eq!(
+            base[..4],
+            dotted[..4],
+            "top-left corner must stay unchanged"
+        );
+        let dot_px = (24 * 32 + 24) * 4;
+        assert_eq!(
+            &dotted[dot_px..dot_px + 4],
+            &dot_color,
+            "bottom-right status dot must carry requested color"
+        );
+        let hicon = create_hicon_from_rgba(32, Some(dot_color));
+        assert!(!hicon.is_null(), "CreateIcon must succeed for 32x32 RGBA");
+        destroy_hicon(hicon);
     }
 }

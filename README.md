@@ -26,13 +26,13 @@
   <a href="https://github.com/vAhmedv/Byproc/releases/latest"><img src="https://img.shields.io/github/v/release/vAhmedv/Byproc?style=flat-square&label=release&color=2563EB" alt="Release"></a>
   <a href="#teknoloji-yığını"><img src="https://img.shields.io/badge/Rust-saf%20std%20%2B%20Win32-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Written in Rust"></a>
   <a href="#30-saniyede-kurulum"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64"></a>
-  <a href="https://github.com/vAhmedv/Byproc/releases/latest"><img src="https://img.shields.io/badge/boyut-3.56%20MiB%20tek%20dosya-059669?style=flat-square" alt="Binary size"></a>
-  <a href="#kaynaktan-derleme-ve-geliştirme"><img src="https://img.shields.io/badge/tests-124%2F124%20geçti-16A34A?style=flat-square" alt="Tests"></a>
+  <a href="https://github.com/vAhmedv/Byproc/releases/latest"><img src="https://img.shields.io/badge/boyut-3.63%20MiB%20tek%20dosya-059669?style=flat-square" alt="Binary size"></a>
+  <a href="#kaynaktan-derleme-ve-geliştirme"><img src="https://img.shields.io/badge/tests-126%2F126%20geçti-16A34A?style=flat-square" alt="Tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748B?style=flat-square" alt="MIT License"></a>
 </p>
 
-<img src="docs/assets/byproc-ui.png" alt="Byproc v0.2.6 Yönetim Arayüzü" width="720">
-<p><em>Byproc v0.2.6 — saf Rust + native Win32 arayüzü, Electron/WebView içermez.</em></p>
+<img src="docs/assets/byproc-ui.png" alt="Byproc v0.2.7 Yönetim Arayüzü" width="720">
+<p><em>Byproc v0.2.7 — saf Rust + native Win32 arayüzü, Electron/WebView içermez.</em></p>
 
 </div>
 
@@ -46,12 +46,12 @@
 | Metrik | Değer |
 |---|---|
 | **Dil ve Çekirdek** | **%100 Saf Rust** (`std::thread` + minimal `windows-sys`) |
-| **Paket Boyutu** | **`3.56 MiB`** tek dosyalık portable `Byproc.exe` |
+| **Paket Boyutu** | **`3.63 MiB`** tek dosyalık portable `Byproc.exe` |
 | **Boşta Kaynak Tüketimi** | **%0 CPU** (`GetMessageW` uyku döngüsü, sistem tepsisi varsayılan olarak kapalı) |
 | **Oyun / Liste Dışı Trafik** | **0 dokunuş** (çekirdekte doğrudan geçiş, kullanıcı alanına alınmaz) |
 | **Kapalıyken Sürücü Ayak İzi** | **`sc.exe query WinDivert == 1060`** (anti-cheat dostu, tam kaldırma) |
 | **Otomatik Profil Tarama** | **20 adaylı** merdiven + **Smart TTL** + çoklu hedef doğrulama |
-| **Test Kapsamı** | **`124 / 124`** birim & entegrasyon testi, **0 clippy uyarısı** |
+| **Test Kapsamı** | **`126 / 126`** birim & entegrasyon testi, **0 clippy uyarısı** |
 
 ---
 
@@ -96,7 +96,7 @@ Byproc performans, düşük bellek kullanımı ve sıfır şişkinlik hedefiyle 
 | **Windows DNS / Registry / `hosts` değişikliği** | ✅ **Hiçbirine dokunmaz** | ❌ Route/DNS değişir | ❌ Çoğunlukla DNS değiştirir |
 | **Otomatik ISS profil bulma (Auto-Tune)** | ✅ **20 aday + Smart TTL** | — | ❌ Manuel `.bat` denemesi |
 | **Oturum içi kendi kendine kurtarma (Auto-Heal)** | ✅ **Evet** | — | ❌ Hayır |
-| **Tek dosya / kurulum boyutu** | 🚀 **`3.56 MiB` (Rust)** | 📦 50–150+ MB | 📦 Çoklu dosya + `.bat` |
+| **Tek dosya / kurulum boyutu** | 🚀 **`3.63 MiB` (Rust)** | 📦 50–150+ MB | 📦 Çoklu dosya + `.bat` |
 
 ---
 
@@ -193,7 +193,7 @@ Ayrıntılı mimari notlar: [ARCHITECTURE.md](ARCHITECTURE.md) · Geliştirme ku
 # 1. SHA256 pinli WinDivert 2.2.2-A ikililerini indir (git'e eklenmez)
 .\scripts\fetch-windivert.ps1
 
-# 2. Doğrulama kapısı (format + clippy -D warnings + 124 test)
+# 2. Doğrulama kapısı (format + clippy -D warnings + 126 test)
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -214,7 +214,7 @@ Yapılandırma örneği: [config.example.toml](config.example.toml) · CLI: `byp
 - [x] **v0.1.0:** Süreç-bazlı DPI-bypass çekirdeği, Auto-Tune, Named Pipe IPC, SCM hizmeti.
 - [x] **v0.2.0 – v0.2.2:** Sessiz `ByprocService`, tek dosyalık `Byproc.exe`, canlı ilerleme + `DiagLog`, çoklu hedef Auto-Tune, `NODATA`/`AAAA`/`HTTPS` DoH düzeltmesi, Auto-Heal ve uygulama içi **`Hizmeti Güncelle`**.
 - [x] **v0.2.3 – v0.2.4:** Ses/WebRTC (`udp_fake`) Auto-Tune, **`Çakışmayı Çöz`**, 7 hazır şablonlu **`Hızlı Ekle ▾`** ve kod denetimi düzeltmeleri.
-- [x] **v0.2.5 – v0.2.6 (mevcut):** Yenilenmiş DPI-duyarlı native Win32 arayüz, 20 adaylı Auto-Tune + Smart TTL, dönen sahte SNI + TLS `Random`, `badack`/`wsize`/`hostcase`, kural bazlı Auto-Tune (**`Tara`**), IPv6 DoH yedekleri, yeniden boyama ve açılış yarışı düzeltmeleri.
+- [x] **v0.2.5 – v0.2.7 (mevcut):** Yenilenmiş DPI-duyarlı native Win32 arayüz, yeni Kırılan Zincir `.exe`/pencere/başlık/tepsi simgesi, 20 adaylı Auto-Tune + Smart TTL, dönen sahte SNI + TLS `Random`, `badack`/`wsize`/`hostcase`, kural bazlı Auto-Tune (**`Tara`**), IPv6 DoH yedekleri, yeniden boyama ve açılış yarışı düzeltmeleri.
 - [ ] **Faz 4:** Uygulama bazında `SOCKS5` / `HTTP Proxy` / `WireGuard` akış yönlendirme (DPI ile aşılamayan IP engelleri için).
 
 ---

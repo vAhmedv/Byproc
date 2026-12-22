@@ -16,11 +16,12 @@ use crate::sys_ui::{
 };
 use crate::theme::{
     self, banner_colors, build_app_icon_rgba, create_hicon_from_rgba, destroy_hicon,
-    draw_brand_badge, draw_button_item, draw_card, draw_dot, draw_metric_card, draw_progress_bar,
-    draw_round_rect, draw_rule_item, draw_text_line, fill_solid, scale, ButtonDrawCtx, ButtonKind,
-    MetricCardSpec, RuleDrawCtx, COL_AMBER, COL_BG, COL_CARD, COL_CONSOLE_BG, COL_CONSOLE_FG,
-    COL_DANGER, COL_INK, COL_INK_MUTED, COL_PRIMARY, COL_PRIMARY_BORDER, COL_PRIMARY_SOFT,
-    COL_SUCCESS, COL_SUCCESS_BORDER, COL_SUCCESS_DARK, COL_SUCCESS_SOFT,
+    draw_brand_icon, draw_button_item, draw_card, draw_dot, draw_metric_card, draw_progress_bar,
+    draw_round_rect, draw_rule_item, draw_text_line, fill_solid, load_exe_icon, scale,
+    ButtonDrawCtx, ButtonKind, IconOwnership, MetricCardSpec, RuleDrawCtx, COL_AMBER, COL_BG,
+    COL_CARD, COL_CONSOLE_BG, COL_CONSOLE_FG, COL_DANGER, COL_INK, COL_INK_MUTED, COL_PRIMARY,
+    COL_PRIMARY_BORDER, COL_PRIMARY_SOFT, COL_SUCCESS, COL_SUCCESS_BORDER, COL_SUCCESS_DARK,
+    COL_SUCCESS_SOFT,
 };
 use crate::TrayCommand;
 use byproc_core::{AppConfig, RunningApp};
@@ -58,13 +59,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED,
     LB_ADDSTRING, LB_ERR, LB_GETCURSEL, LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL,
     LB_SETITEMHEIGHT, LB_SETTOPINDEX, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
-    MB_YESNO, MF_CHECKED, MF_GRAYED, MF_STRING, MINMAXINFO, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_MEASUREITEM, WM_MOUSEMOVE, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    MB_YESNO, MF_CHECKED, MF_GRAYED, MF_STRING, MINMAXINFO, MSG, SM_CXICON, SM_CXSCREEN,
+    SM_CXSMICON, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_MEASUREITEM, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 pub const MAIN_WINDOW_CLASS: &str = "ByprocMainWindow";
@@ -212,6 +214,7 @@ struct WindowHandles {
     brush_console: HBRUSH,
     icon_big: HICON,
     icon_small: HICON,
+    icon_badge: HICON,
     // Child controls
     btn_clean_conflict: HWND,
     btn_install: HWND,
@@ -267,6 +270,7 @@ impl Default for WindowHandles {
             brush_console: std::ptr::null_mut(),
             icon_big: std::ptr::null_mut(),
             icon_small: std::ptr::null_mut(),
+            icon_badge: std::ptr::null_mut(),
             btn_clean_conflict: std::ptr::null_mut(),
             btn_install: std::ptr::null_mut(),
             btn_uninstall: std::ptr::null_mut(),
@@ -688,11 +692,11 @@ fn lb_add_string(hwnd: HWND, text: &str) {
     }
 }
 
-fn tray_accent(tone: TrayIconTone) -> [u8; 4] {
+fn tray_status_dot(tone: TrayIconTone) -> Option<[u8; 4]> {
     match tone {
-        TrayIconTone::Running => [16, 185, 129, 255],
-        TrayIconTone::Paused => [217, 119, 6, 255],
-        TrayIconTone::Idle => [37, 99, 235, 255],
+        TrayIconTone::Running => Some([16, 185, 129, 255]),
+        TrayIconTone::Paused => Some([217, 119, 6, 255]),
+        TrayIconTone::Idle => None,
     }
 }
 
@@ -748,13 +752,14 @@ fn sync_tray(ui: &mut WindowHandles, state: &UiState) {
             let _ = tray.set_tooltip(Some(state.status_text()));
             if ui.tray_tone != tone {
                 if let Ok(icon) =
-                    Icon::from_rgba(build_app_icon_rgba(32, tray_accent(tone)), 32, 32)
+                    Icon::from_rgba(build_app_icon_rgba(32, tray_status_dot(tone)), 32, 32)
                 {
                     let _ = tray.set_icon(Some(icon));
                 }
                 ui.tray_tone = tone;
             }
-        } else if let Ok(icon) = Icon::from_rgba(build_app_icon_rgba(32, tray_accent(tone)), 32, 32)
+        } else if let Ok(icon) =
+            Icon::from_rgba(build_app_icon_rgba(32, tray_status_dot(tone)), 32, 32)
         {
             if let Ok(tray) = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
@@ -1082,7 +1087,7 @@ fn paint_header(hdc: HDC, ui: &WindowHandles, snapshot: &UiState) {
     } else {
         COL_SUCCESS_DARK
     };
-    draw_brand_badge(hdc, &badge_r, accent, d);
+    draw_brand_icon(hdc, &badge_r, ui.icon_badge, accent, d);
 
     let title_r = RECT {
         left: badge_r.right + scale(12, d),
@@ -2380,6 +2385,8 @@ fn handle_wm_destroy(hwnd: HWND) {
         ui.icon_big = std::ptr::null_mut();
         destroy_hicon(ui.icon_small);
         ui.icon_small = std::ptr::null_mut();
+        destroy_hicon(ui.icon_badge);
+        ui.icon_badge = std::ptr::null_mut();
         p
     } else {
         std::ptr::null_mut()
@@ -2406,6 +2413,14 @@ fn handle_dpi_changed(c: &AppContext, hwnd: HWND, new_dpi: u32, lparam: LPARAM) 
         ui.dpi = clamped_dpi;
         ui.fonts.destroy();
         ui.fonts = FontSet::create(ui.dpi);
+        destroy_hicon(ui.icon_badge);
+        let badge_sz = scale(36, ui.dpi);
+        let badge_icon = load_exe_icon(badge_sz, IconOwnership::Owned);
+        ui.icon_badge = if badge_icon.is_null() {
+            create_hicon_from_rgba(u32::try_from(badge_sz).unwrap_or(36), None)
+        } else {
+            badge_icon
+        };
         let ctls = [
             (ui.btn_clean_conflict, ui.fonts.small),
             (ui.btn_install, ui.fonts.bold),
@@ -3012,9 +3027,30 @@ fn build_log_controls(hwnd: HWND, inst: HINSTANCE, ui: &mut WindowHandles) {
 }
 
 fn attach_window_icons(hwnd: HWND, ui: &mut WindowHandles) {
-    let accent = [37, 99, 235, 255];
-    ui.icon_big = create_hicon_from_rgba(32, accent);
-    ui.icon_small = create_hicon_from_rgba(16, accent);
+    // SAFETY: query standard system icon dimensions for current DPI.
+    let big_sz = unsafe { GetSystemMetrics(SM_CXICON) }.max(32);
+    // SAFETY: query standard small icon dimension for titlebar.
+    let small_sz = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let badge_sz = scale(36, ui.dpi);
+
+    let big = load_exe_icon(big_sz, IconOwnership::Owned);
+    ui.icon_big = if big.is_null() {
+        create_hicon_from_rgba(u32::try_from(big_sz).unwrap_or(32), None)
+    } else {
+        big
+    };
+    let small = load_exe_icon(small_sz, IconOwnership::Owned);
+    ui.icon_small = if small.is_null() {
+        create_hicon_from_rgba(u32::try_from(small_sz).unwrap_or(16), None)
+    } else {
+        small
+    };
+    let badge = load_exe_icon(badge_sz, IconOwnership::Owned);
+    ui.icon_badge = if badge.is_null() {
+        create_hicon_from_rgba(u32::try_from(badge_sz).unwrap_or(36), None)
+    } else {
+        badge
+    };
     if !ui.icon_big.is_null() {
         // SAFETY: setting window big icon owned by WindowHandles.
         unsafe {
@@ -3122,11 +3158,20 @@ fn register_window_classes(inst: HINSTANCE) -> Result<(), String> {
     let pick_cls = wide_nul(PICKER_WINDOW_CLASS);
     // SAFETY: solid class background brush owned by window class lifetime.
     let bg_brush = unsafe { CreateSolidBrush(COL_BG) };
+    // SAFETY: query system big/small icon sizes for shared class icons.
+    let big_sz = unsafe { GetSystemMetrics(SM_CXICON) }.max(32);
+    // SAFETY: query system small icon size for shared class icon.
+    let small_sz = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    // Shared icons loaded from resource ID 1 are owned by the OS class lifetime.
+    let class_icon = load_exe_icon(big_sz, IconOwnership::Shared);
+    let class_icon_sm = load_exe_icon(small_sz, IconOwnership::Shared);
     // SAFETY: WNDCLASSEXW is POD; zeroed is valid before setting fields.
     let mut wc: WNDCLASSEXW = unsafe { std::mem::zeroed() };
     wc.cbSize = u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(0);
     wc.lpfnWndProc = Some(main_wnd_proc);
     wc.hInstance = inst;
+    wc.hIcon = class_icon;
+    wc.hIconSm = class_icon_sm;
     wc.hCursor = cursor;
     wc.hbrBackground = bg_brush;
     wc.lpszClassName = main_cls.as_ptr();
