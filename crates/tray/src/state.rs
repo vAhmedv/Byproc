@@ -124,6 +124,30 @@ impl UiPrefs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerTone {
+    None,
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleRowSummary {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub is_dpi: bool,
+    pub include_children: bool,
+    pub mode_tag: &'static str,
+    pub criteria: String,
+    pub packets_modified: u64,
+    pub quic_dropped: u64,
+    pub udp_fakes_sent: u64,
+    pub send_failures: u64,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent UI snapshot flags mirrored from IPC Status and prefs"
@@ -144,11 +168,14 @@ pub struct UiState {
     pub config: AppConfig,
     pub rule_metrics: HashMap<String, RuleMetrics>,
     pub apps: Vec<RunningApp>,
+    pub apps_loading: bool,
     pub service: ServiceStateInfo,
     pub driver_conflict: DriverConflict,
     pub local_files: LocalFiles,
     pub status_message: String,
+    pub status_is_error: bool,
     pub show_tray_icon: bool,
+    pub auto_scroll_logs: bool,
     pub install_done_notice: bool,
     pub log_lines: Vec<String>,
     pub autotune_running: bool,
@@ -178,16 +205,19 @@ impl Default for UiState {
             config: AppConfig::default(),
             rule_metrics: HashMap::new(),
             apps: Vec::new(),
+            apps_loading: false,
             service: ServiceStateInfo::NotInstalled,
             driver_conflict: DriverConflict::None,
             local_files: LocalFiles::default(),
             status_message: String::new(),
+            status_is_error: false,
             show_tray_icon: false,
+            auto_scroll_logs: true,
             install_done_notice: false,
             log_lines: Vec::new(),
             autotune_running: false,
             autotune_step: 0,
-            autotune_total: 19,
+            autotune_total: 20,
             autotune_current: String::new(),
             autotune_elapsed_ms: 0,
             ui_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -261,17 +291,92 @@ impl UiState {
         is_newer_version(&self.ui_version, &self.engine_version)
     }
 
-    /// Actionable Turkish warning banner, or empty string when healthy.
-    pub fn warning_text(&self) -> String {
+    /// Clear live engine fields after disconnect so UI and support reports
+    /// never display stale metrics, profile names, or versions.
+    pub fn clear_disconnected(&mut self) {
+        self.connected = false;
+        self.paused = true;
+        self.capture_active = false;
+        self.capture_backend.clear();
+        self.active_profile_name.clear();
+        self.dns_status.clear();
+        self.last_diagnosis.clear();
+        self.total_modified = 0;
+        self.total_quic_dropped = 0;
+        self.total_send_failures = 0;
+        self.active_rules = 0;
+        self.rule_metrics.clear();
+        self.autotune_running = false;
+        self.autotune_step = 0;
+        self.autotune_current.clear();
+        self.autotune_elapsed_ms = 0;
+        self.engine_version.clear();
+        self.apps_loading = false;
+    }
+
+    /// Return the currently active `DpiProfile` (inherited by newly added rules).
+    pub fn active_dpi_profile(&self) -> DpiProfile {
+        self.config
+            .rules
+            .iter()
+            .find_map(|r| match &r.mode {
+                RouteMode::DpiBypass(p) => Some(p.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Short status label for the header status pill.
+    pub fn status_pill_text(&self) -> String {
+        if !self.connected {
+            return match &self.service {
+                ServiceStateInfo::NotInstalled => "Hizmet kurulu değil".to_string(),
+                ServiceStateInfo::Stopped { .. } => "Hizmet durdurulmuş".to_string(),
+                ServiceStateInfo::Running { .. } => "Bağlanıyor...".to_string(),
+                ServiceStateInfo::Other { .. } => "Hazırlanıyor...".to_string(),
+            };
+        }
+        if self.paused {
+            return "Duraklatıldı".to_string();
+        }
+        if self.autotune_running {
+            return "Auto-Tune çalışıyor".to_string();
+        }
+        if self.active_profile_name.is_empty() {
+            return format!("Çalışıyor • {} kural", self.active_rules);
+        }
+        format!("Çalışıyor • {}", self.active_profile_name)
+    }
+
+    /// Human-readable DNS status text for the KPI card.
+    pub fn dns_label(&self) -> (&'static str, &'static str) {
+        if !self.connected {
+            return ("—", "hizmet bağlantısı yok");
+        }
+        match self.dns_status.as_str() {
+            "clean" => ("Temiz", "sistem DNS doğrulandı"),
+            "auto_doh_active" => ("DoH Aktif", "otomatik DNS kurtarma"),
+            "force_doh" => ("DoH Zorlu", "tüm DNS şifreli çözülüyor"),
+            "off" => ("Kapalı", "DNS müdahalesi kapalı"),
+            _ => ("Beklemede", "henüz sınıflandırılmadı"),
+        }
+    }
+
+    /// Structured banner `(tone, text)` for the top notification strip.
+    pub fn warning_banner(&self) -> (BannerTone, String) {
         if !self.local_files.is_ready() {
             let missing = self.local_files.missing_names().join(", ");
-            return format!(
-                "Uyarı: Eksik dosya ({missing}). Bu dosyaları Byproc.exe ile aynı klasöre koyun."
+            return (
+                BannerTone::Error,
+                format!("Eksik dosya: {missing}. Bu dosyaları Byproc.exe ile aynı klasöre koyun."),
             );
         }
         if let DriverConflict::ForeignDriver { path } = &self.driver_conflict {
-            return format!(
-                "Uyarı: Farklı bir WinDivert yüklü ({path}). \"Çakışmayı Çöz\" ile temizleyin."
+            return (
+                BannerTone::Warning,
+                format!(
+                    "Farklı bir WinDivert yüklü ({path}). Sağdaki \"Çakışmayı Çöz\" ile temizleyin."
+                ),
             );
         }
         if self.update_available() {
@@ -280,32 +385,89 @@ impl UiState {
             } else {
                 format!("v{}", self.engine_version)
             };
-            return format!(
-                "Güncelleme mevcut ({cur} → v{}). \"Hizmeti Güncelle\" düğmesine tıklayın.",
-                self.ui_version
+            return (
+                BannerTone::Info,
+                format!(
+                    "Yeni sürüm hazır ({cur} → v{}). \"Hizmeti Güncelle\" düğmesine tıklayın.",
+                    self.ui_version
+                ),
             );
         }
         if self.service_path_mismatch() {
-            return "Uyarı: Byproc klasörü taşınmış. \"Hizmet Olarak Kur\" ile güncelleyin."
-                .to_string();
+            return (
+                BannerTone::Warning,
+                "Byproc klasörü taşınmış. \"Hizmet Olarak Kur\" ile güncelleyin.".to_string(),
+            );
         }
         if self.install_done_notice
             && !self.autotune_running
             && !self.active_profile_name.is_empty()
         {
-            return format!(
-                "Kurulum tamamlandı ({})! Bu Byproc.exe dosyasını güvenle kapatıp silebilirsiniz.",
-                self.active_profile_name
+            return (
+                BannerTone::Success,
+                format!(
+                    "Kurulum tamamlandı ({})! Bu Byproc.exe dosyasını güvenle kapatıp silebilirsiniz.",
+                    self.active_profile_name
+                ),
             );
         }
         if !self.status_message.is_empty() {
-            return self.status_message.clone();
+            let tone = if self.status_is_error {
+                BannerTone::Error
+            } else {
+                BannerTone::Info
+            };
+            return (tone, self.status_message.clone());
         }
         if !self.last_diagnosis.is_empty() && self.last_diagnosis.contains("IP blocked") {
-            return "Not: DPI ile aşılamayan IP engeli algılandı (proxy/tünel gerekir)."
-                .to_string();
+            return (
+                BannerTone::Warning,
+                "DPI ile aşılamayan IP engeli algılandı (proxy/tünel gerekir).".to_string(),
+            );
         }
-        String::new()
+        (BannerTone::None, String::new())
+    }
+
+    /// Actionable Turkish warning banner, or empty string when healthy.
+    #[cfg(test)]
+    pub fn warning_text(&self) -> String {
+        self.warning_banner().1
+    }
+
+    /// Structured owner-draw rows for the rules list.
+    pub fn rule_rows(&self) -> Vec<RuleRowSummary> {
+        self.config
+            .rules
+            .iter()
+            .map(|rule| {
+                let criteria = match &rule.match_criteria {
+                    MatchCriteria::ExactName { exe_name } => exe_name.clone(),
+                    MatchCriteria::PathPrefix { prefix } => prefix.clone(),
+                    MatchCriteria::Glob { pattern } => pattern.clone(),
+                    MatchCriteria::Any { patterns } => format!("{} eşleşme deseni", patterns.len()),
+                };
+                let (mode_tag, is_dpi) = match &rule.mode {
+                    RouteMode::DpiBypass(_) => ("DPI", true),
+                    RouteMode::Socks5(_) => ("SOCKS5", false),
+                    RouteMode::HttpProxy(_) => ("HTTP", false),
+                    RouteMode::WireGuard(_) => ("WG", false),
+                };
+                let m = self.rule_metrics.get(&rule.id);
+                RuleRowSummary {
+                    id: rule.id.clone(),
+                    name: rule.name.clone(),
+                    enabled: rule.enabled,
+                    is_dpi,
+                    include_children: rule.include_children,
+                    mode_tag,
+                    criteria,
+                    packets_modified: m.map_or(0, |v| v.packets_modified),
+                    quic_dropped: m.map_or(0, |v| v.quic_dropped),
+                    udp_fakes_sent: m.map_or(0, |v| v.udp_fakes_sent),
+                    send_failures: m.map_or(0, |v| v.send_failures),
+                }
+            })
+            .collect()
     }
 
     /// Human-readable line for one rule inside the native listbox.
@@ -349,6 +511,8 @@ impl UiState {
             )
         } else if !self.last_diagnosis.is_empty() {
             format!("Auto-Tune: {}", self.last_diagnosis)
+        } else if !self.active_profile_name.is_empty() {
+            format!("Auto-Tune: Aktif profil — {}", self.active_profile_name)
         } else if !self.status_message.is_empty() {
             format!("Auto-Tune: {}", self.status_message)
         } else {
@@ -438,6 +602,8 @@ impl UiState {
             || self.autotune_current != other.autotune_current
             || self.autotune_elapsed_ms != other.autotune_elapsed_ms
             || self.engine_version != other.engine_version
+            || self.status_message != other.status_message
+            || self.status_is_error != other.status_is_error
             || self.apps != other.apps;
         if changed {
             self.connected = other.connected;
@@ -464,6 +630,8 @@ impl UiState {
             self.autotune_current.clone_from(&other.autotune_current);
             self.autotune_elapsed_ms = other.autotune_elapsed_ms;
             self.engine_version.clone_from(&other.engine_version);
+            self.status_message.clone_from(&other.status_message);
+            self.status_is_error = other.status_is_error;
             if !other.apps.is_empty() {
                 self.apps.clone_from(&other.apps);
             }
@@ -694,8 +862,13 @@ pub fn apply_preset_rule(config: &mut AppConfig, preset: &AppPreset) -> bool {
     true
 }
 
-/// Build a new enabled `DpiBypass` rule for an executable name.
-pub fn make_exe_rule(exe_name: String, existing: &[AppRule]) -> AppRule {
+/// Build a new enabled `DpiBypass` rule for an executable name, inheriting
+/// `inherited_profile` so Auto-Tune winners apply immediately to new rules.
+pub fn make_exe_rule_with_profile(
+    exe_name: String,
+    existing: &[AppRule],
+    inherited_profile: DpiProfile,
+) -> AppRule {
     let base = slugify(&exe_name);
     let id = unique_rule_id(&base, existing);
     let display = exe_name
@@ -709,7 +882,23 @@ pub fn make_exe_rule(exe_name: String, existing: &[AppRule]) -> AppRule {
         enabled: true,
         match_criteria: MatchCriteria::ExactName { exe_name },
         include_children: false,
-        mode: RouteMode::DpiBypass(DpiProfile::default()),
+        mode: RouteMode::DpiBypass(inherited_profile),
+    }
+}
+
+/// Build a new enabled `DpiBypass` rule with a default profile.
+#[cfg(test)]
+pub fn make_exe_rule(exe_name: String, existing: &[AppRule]) -> AppRule {
+    make_exe_rule_with_profile(exe_name, existing, DpiProfile::default())
+}
+
+/// Toggle `include_children` on the specified rule; returns true if found.
+pub fn toggle_rule_children(config: &mut AppConfig, rule_id: &str) -> bool {
+    if let Some(rule) = config.rules.iter_mut().find(|r| r.id == rule_id) {
+        rule.include_children = !rule.include_children;
+        true
+    } else {
+        false
     }
 }
 
@@ -769,6 +958,55 @@ mod tests {
             path: r"C:\SplitWire\WinDivert64.sys".to_string(),
         };
         assert!(s.warning_text().contains("Farklı bir WinDivert"));
+        assert_eq!(s.warning_banner().0, BannerTone::Warning);
+    }
+
+    #[test]
+    fn clear_disconnected_resets_stale_fields_and_exe_rule_inherits_profile() {
+        let mut s = UiState {
+            connected: true,
+            paused: false,
+            capture_active: true,
+            active_profile_name: "tr-disorder-seqovl".to_string(),
+            dns_status: "force_doh".to_string(),
+            engine_version: "0.2.5".to_string(),
+            total_modified: 42,
+            ..UiState::default()
+        };
+        s.clear_disconnected();
+        assert!(!s.connected);
+        assert!(s.paused);
+        assert!(s.active_profile_name.is_empty());
+        assert!(s.engine_version.is_empty());
+        assert_eq!(s.total_modified, 0);
+
+        let prof = DpiProfile {
+            seqovl: Some(1),
+            reverse_order: true,
+            ..DpiProfile::default()
+        };
+        let rule = make_exe_rule_with_profile("Brave.exe".to_string(), &[], prof.clone());
+        assert_eq!(rule.mode, RouteMode::DpiBypass(prof));
+
+        let mut cfg = AppConfig::new(vec![rule]);
+        assert!(!cfg.rules[0].include_children);
+        assert!(toggle_rule_children(&mut cfg, "brave"));
+        assert!(cfg.rules[0].include_children);
+
+        // merge_poll must propagate cleared status_message / status_is_error.
+        let mut cur = UiState {
+            status_message: "Auto-Tune başlatıldı...".to_string(),
+            status_is_error: true,
+            ..UiState::default()
+        };
+        let fresh = UiState {
+            status_message: String::new(),
+            status_is_error: false,
+            ..UiState::default()
+        };
+        assert!(cur.merge_poll(&fresh));
+        assert!(cur.status_message.is_empty());
+        assert!(!cur.status_is_error);
     }
 
     #[test]

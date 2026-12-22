@@ -131,6 +131,9 @@ mode = { type = "dpi_bypass", config = { split_mode = { payload_offset = 2 }, re
     $winnerLine = ($doneLines | Where-Object { $_ -like "*Auto-Tune done:*" } | Select-Object -Last 1)
     Record ($winnerLine -like "*winner*") "Multi-Target Auto-Tune" "$winnerLine"
 
+    $quicLine = ($doneLines | Where-Object { $_ -like "*QUIC probe:*" } | Select-Object -Last 1)
+    Record (-not [string]::IsNullOrEmpty($quicLine)) "QUIC Auto-Tune Probe" "$quicLine"
+
     $stunLine = ($doneLines | Where-Object { $_ -like "*UDP/STUN check:*" } | Select-Object -Last 1)
     Record (-not [string]::IsNullOrEmpty($stunLine)) "UDP/STUN Auto-Tune Probe" "$stunLine"
 

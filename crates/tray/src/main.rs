@@ -12,6 +12,7 @@ mod bundle;
 mod client;
 mod state;
 mod sys_ui;
+mod theme;
 mod window;
 
 use byproc_core::{AppConfig, Request, Response, RuleMetrics};
@@ -31,6 +32,7 @@ pub enum TrayCommand {
     ToggleEngine(bool),
     SetRules(AppConfig),
     RunAutoTune,
+    RunAutoTuneForRule(String),
     RefreshApps,
     RefreshLogs,
 }
@@ -136,6 +138,13 @@ fn refresh_from_engine(
     let driver_conflict = sys_ui::probe_driver_conflict(&local_files);
     let service = sys_ui::probe_byproc_service();
     let mut slot = window::lock_state(state);
+    // Clear transient "Auto-Tune started" banner once the scan finishes.
+    let preserved_status =
+        if slot.autotune_running && !logs.autotune_running && !slot.status_is_error {
+            String::new()
+        } else {
+            slot.status_message.clone()
+        };
     let fresh = UiState {
         connected: true,
         paused,
@@ -151,11 +160,14 @@ fn refresh_from_engine(
         config,
         rule_metrics,
         apps: Vec::new(),
+        apps_loading: slot.apps_loading,
         service,
         driver_conflict,
         local_files,
-        status_message: String::new(),
+        status_message: preserved_status,
+        status_is_error: slot.status_is_error,
         show_tray_icon: slot.show_tray_icon,
+        auto_scroll_logs: slot.auto_scroll_logs,
         install_done_notice: slot.install_done_notice,
         log_lines: logs.lines,
         autotune_running: logs.autotune_running,
@@ -170,6 +182,85 @@ fn refresh_from_engine(
     Ok(slot.merge_poll(&fresh))
 }
 
+#[derive(Clone, Copy)]
+enum StatusKind {
+    Info,
+    Error,
+}
+
+fn set_status(state: &Arc<Mutex<UiState>>, hwnd_addr: usize, message: String, kind: StatusKind) {
+    let mut slot = window::lock_state(state);
+    slot.status_message = message;
+    slot.status_is_error = matches!(kind, StatusKind::Error);
+    slot.version += 1;
+    window::notify_refresh(hwnd_addr);
+}
+
+fn send_autotune_request(
+    client: &mut EngineClient,
+    state: &Arc<Mutex<UiState>>,
+    hwnd_addr: usize,
+    req: Request,
+    fallback_msg: &str,
+    err_prefix: &str,
+) -> bool {
+    let (msg, kind) = match client.request(req) {
+        Ok(Response::Ack { message }) => (message, StatusKind::Info),
+        Ok(Response::Error { message }) => (format!("Hata: {message}"), StatusKind::Error),
+        Ok(_) => (fallback_msg.to_string(), StatusKind::Info),
+        Err(e) => {
+            warn!(error = %e, "{err_prefix}");
+            set_status(
+                state,
+                hwnd_addr,
+                format!("{err_prefix}: {e}"),
+                StatusKind::Error,
+            );
+            client.disconnect();
+            return false;
+        }
+    };
+    set_status(state, hwnd_addr, msg, kind);
+    true
+}
+
+fn send_ack_cmd(
+    client: &mut EngineClient,
+    state: &Arc<Mutex<UiState>>,
+    hwnd_addr: usize,
+    req: Request,
+    reject_prefix: &str,
+    io_prefix: &str,
+) -> bool {
+    match client.request(req) {
+        Ok(Response::Ack { .. }) => {
+            set_status(state, hwnd_addr, String::new(), StatusKind::Info);
+            true
+        }
+        Ok(Response::Error { message }) => {
+            set_status(
+                state,
+                hwnd_addr,
+                format!("{reject_prefix}: {message}"),
+                StatusKind::Error,
+            );
+            true
+        }
+        Ok(_) => true,
+        Err(e) => {
+            warn!(error = %e, "{io_prefix}");
+            set_status(
+                state,
+                hwnd_addr,
+                format!("{io_prefix}: {e}"),
+                StatusKind::Error,
+            );
+            client.disconnect();
+            false
+        }
+    }
+}
+
 fn execute_pending(
     client: &mut EngineClient,
     state: &Arc<Mutex<UiState>>,
@@ -182,55 +273,66 @@ fn execute_pending(
     }
     let mut picker_updated = false;
     for cmd in pending {
-        match cmd {
-            TrayCommand::ToggleEngine(enabled) => {
-                if let Err(e) = client.request(Request::ToggleEngine { enabled }) {
-                    warn!(error = %e, "toggle command failed");
-                    client.disconnect();
-                    break;
-                }
-            }
-            TrayCommand::SetRules(config) => {
-                if let Err(e) = client.request(Request::SetRules { config }) {
-                    warn!(error = %e, "set_rules command failed");
-                    client.disconnect();
-                    break;
-                }
-            }
-            TrayCommand::RunAutoTune => {
-                let msg = match client.request(Request::RunAutoTune) {
-                    Ok(Response::Ack { message }) => message,
-                    Ok(Response::Error { message }) => format!("Hata: {message}"),
-                    Ok(_) => "Auto-Tune tamamlandı.".to_string(),
-                    Err(e) => {
-                        warn!(error = %e, "auto-tune command failed");
-                        client.disconnect();
-                        break;
-                    }
-                };
-                let mut slot = window::lock_state(state);
-                slot.status_message = msg;
-                slot.version += 1;
-                window::notify_refresh(hwnd_addr);
-            }
-            TrayCommand::RefreshLogs => {
-                // Handled by the immediate refresh cycle right after execute_pending.
-            }
+        let ok = match cmd {
+            TrayCommand::ToggleEngine(enabled) => send_ack_cmd(
+                client,
+                state,
+                hwnd_addr,
+                Request::ToggleEngine { enabled },
+                "Hata",
+                "Komut gönderilemedi",
+            ),
+            TrayCommand::SetRules(config) => send_ack_cmd(
+                client,
+                state,
+                hwnd_addr,
+                Request::SetRules { config },
+                "Kural güncellenemedi",
+                "Kural kaydedilemedi",
+            ),
+            TrayCommand::RunAutoTune => send_autotune_request(
+                client,
+                state,
+                hwnd_addr,
+                Request::RunAutoTune,
+                "Auto-Tune başlatıldı.",
+                "Auto-Tune başlatılamadı",
+            ),
+            TrayCommand::RunAutoTuneForRule(rule_id) => send_autotune_request(
+                client,
+                state,
+                hwnd_addr,
+                Request::RunAutoTuneForRule { rule_id },
+                "Kural taraması başlatıldı.",
+                "Kural taraması başlatılamadı",
+            ),
+            TrayCommand::RefreshLogs => true,
             TrayCommand::RefreshApps => match client.request(Request::ListActiveProcesses {
                 include_system: false,
             }) {
                 Ok(Response::ActiveProcesses { apps }) => {
                     let mut slot = window::lock_state(state);
                     slot.apps = apps;
+                    slot.apps_loading = false;
                     picker_updated = true;
+                    true
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    window::lock_state(state).apps_loading = false;
+                    picker_updated = true;
+                    true
+                }
                 Err(e) => {
                     warn!(error = %e, "list_active_processes failed");
+                    window::lock_state(state).apps_loading = false;
+                    picker_updated = true;
                     client.disconnect();
-                    break;
+                    false
                 }
             },
+        };
+        if !ok {
+            break;
         }
     }
     if picker_updated {
@@ -259,7 +361,7 @@ fn poll_loop(
             let changed = {
                 let mut slot = window::lock_state(&state);
                 let mut next = slot.clone();
-                next.connected = false;
+                next.clear_disconnected();
                 next.local_files = local_files;
                 next.driver_conflict = driver_conflict;
                 next.service = service;
@@ -292,9 +394,7 @@ fn poll_loop(
                 debug!(error = %e, "engine pipe disconnected; retrying");
                 client.disconnect();
                 let mut slot = window::lock_state(&state);
-                slot.connected = false;
-                slot.paused = true;
-                slot.capture_active = false;
+                slot.clear_disconnected();
                 slot.version += 1;
                 window::notify_refresh(hwnd_addr);
             }

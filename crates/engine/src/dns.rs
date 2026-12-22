@@ -69,7 +69,15 @@ pub const QTYPE_AAAA: u16 = 28;
 pub const QTYPE_HTTPS: u16 = 65;
 
 /// Ordered encrypted `DoH` fallback providers (RFC 8484 POST `/dns-query`).
-pub const DOH_PROVIDERS: [&str; 4] = ["1.1.1.1", "9.9.9.9", "8.8.8.8", "1.0.0.1"];
+/// IPv4 providers are tried first; IPv6 literals act as last-resort backups.
+pub const DOH_PROVIDERS: [&str; 6] = [
+    "1.1.1.1",
+    "9.9.9.9",
+    "8.8.8.8",
+    "1.0.0.1",
+    "2606:4700:4700::1111",
+    "2001:4860:4860::8888",
+];
 
 /// True when `qtype` should be resolved over `DoH` when recovery is active.
 pub fn is_intercepted_qtype(qtype: u16) -> bool {
@@ -821,7 +829,12 @@ fn doh_post(server_ip: &str, wire: &[u8]) -> Option<Vec<u8>> {
             DOH_TIMEOUT_MS,
         );
     }
-    let server_wide = wide_nul(server_ip);
+    let server_host = if server_ip.contains(':') && !server_ip.starts_with('[') {
+        format!("[{server_ip}]")
+    } else {
+        server_ip.to_string()
+    };
+    let server_wide = wide_nul(&server_host);
     // SAFETY: session live; server name NUL-terminated.
     let connect_raw = unsafe { WinHttpConnect(session.0, server_wide.as_ptr(), 443, 0) };
     if connect_raw.is_null() {
@@ -1144,7 +1157,17 @@ mod tests {
 
     #[test]
     fn doh_providers_include_quad9_and_cloudflare_secondary() {
-        assert_eq!(DOH_PROVIDERS, ["1.1.1.1", "9.9.9.9", "8.8.8.8", "1.0.0.1"]);
+        assert_eq!(
+            DOH_PROVIDERS,
+            [
+                "1.1.1.1",
+                "9.9.9.9",
+                "8.8.8.8",
+                "1.0.0.1",
+                "2606:4700:4700::1111",
+                "2001:4860:4860::8888",
+            ]
+        );
     }
 
     #[test]

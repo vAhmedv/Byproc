@@ -7,7 +7,7 @@
 //! change; the probe entry is removed when the probe ends.
 
 use crate::windivert::FlowTable;
-use byproc_core::dpi::{build_client_hello_payload, FlowKey};
+use byproc_core::dpi::{build_client_hello_payload, server_distance, FlowKey};
 use byproc_core::{DpiProfile, FakeMode, QuicPolicy, SplitMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -242,6 +242,12 @@ pub fn strategy_ladder() -> Vec<(&'static str, DpiProfile)> {
     badts.badts = true;
     badts.fake_repeats = 2;
 
+    // Corrupted TCP ACK decoy fake (badack fooling).
+    let mut badack = fixed_ttl_profile(3);
+    badack.reverse_order = true;
+    badack.badack = true;
+    badack.fake_repeats = 2;
+
     let mut wrong_cksum = base_profile();
     wrong_cksum.split_mode = Some(SplitMode::PayloadOffset(2));
     wrong_cksum.reverse_order = true;
@@ -259,6 +265,7 @@ pub fn strategy_ladder() -> Vec<(&'static str, DpiProfile)> {
         ("tr-fakeddisorder-ttl3", fakeddisorder),
         ("tr-padded-fake-517", padded517),
         ("tr-badts-ttl3", badts),
+        ("tr-badack-ttl3", badack),
         ("tr-fake-ttl-5", fixed_ttl_profile(5)),
         ("tr-fake-ttl-8", fixed_ttl_profile(8)),
         ("tr-fake-ttl-3", fixed_ttl_profile(3)),
@@ -282,27 +289,50 @@ pub fn strategy_ladder() -> Vec<(&'static str, DpiProfile)> {
     ]
 }
 
-/// One isolated probe attempt against an explicit SNI hostname and endpoint.
-pub fn probe_once_host(
+fn probe_twice_detail_with_ttl(
+    table: &FlowTable,
+    candidate: &DpiProfile,
+    ip: IpAddr,
+    port: u16,
+) -> (bool, String, Option<u8>) {
+    let (first, ttl1) = probe_once_host_with_ttl(table, candidate, PROBE_TARGET_HOST, ip, port);
+    if !first.passed() {
+        return (false, first.format_short(), ttl1);
+    }
+    let (second, ttl2) = probe_once_host_with_ttl(table, candidate, PROBE_TARGET_HOST, ip, port);
+    let ttl = ttl1.or(ttl2);
+    if !second.passed() {
+        return (false, format!("2. deneme: {}", second.format_short()), ttl);
+    }
+    (true, format!("2/2 {}", second.format_short()), ttl)
+}
+
+fn probe_once_host_with_ttl(
     table: &FlowTable,
     candidate: &DpiProfile,
     host: &str,
     ip: IpAddr,
     port: u16,
-) -> ProbeDetail {
+) -> (ProbeDetail, Option<u8>) {
     let addr = SocketAddr::new(ip, port);
     let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
         Ok(s) => s,
         Err(e) => {
-            return ProbeDetail::ConnectError {
-                message: e.to_string(),
-            };
+            return (
+                ProbeDetail::ConnectError {
+                    message: e.to_string(),
+                },
+                None,
+            );
         }
     };
     let Ok(local) = stream.local_addr() else {
-        return ProbeDetail::ConnectError {
-            message: "local_addr failed".to_string(),
-        };
+        return (
+            ProbeDetail::ConnectError {
+                message: "local_addr failed".to_string(),
+            },
+            None,
+        );
     };
     let key = FlowKey {
         protocol: 6,
@@ -354,9 +384,24 @@ pub fn probe_once_host(
             },
         }
     };
+    let ttl = table
+        .get(&key)
+        .and_then(|e| u8::try_from(e.server_ttl.load(Ordering::Relaxed)).ok())
+        .filter(|&t| t > 0);
     table.remove(&key);
     drop(stream);
-    detail
+    (detail, ttl)
+}
+
+/// One isolated probe attempt against an explicit SNI hostname and endpoint.
+pub fn probe_once_host(
+    table: &FlowTable,
+    candidate: &DpiProfile,
+    host: &str,
+    ip: IpAddr,
+    port: u16,
+) -> ProbeDetail {
+    probe_once_host_with_ttl(table, candidate, host, ip, port).0
 }
 
 /// One isolated probe attempt returning a detailed outcome.
@@ -407,6 +452,47 @@ fn probe_twice_detail(
     (true, format!("2/2 {}", second.format_short()))
 }
 
+fn try_smart_ttl_calibration<F>(
+    table: &FlowTable,
+    primary_ip: IpAddr,
+    confirm_targets: &[ProbeTarget],
+    observed_ttl: u8,
+    total: usize,
+    on_event: &mut F,
+) -> Option<(&'static str, DpiProfile)>
+where
+    F: FnMut(AutoTuneEvent),
+{
+    for cand_ttl in smart_ttl_candidates(observed_ttl) {
+        on_event(AutoTuneEvent::Testing {
+            step: total,
+            total,
+            name: "smart-ttl-calibrated",
+        });
+        let candidate = fixed_ttl_profile(cand_ttl);
+        let (ok, _) = probe_twice_detail(table, &candidate, primary_ip, PROBE_PORT);
+        if !ok {
+            continue;
+        }
+        let confirm_ok = confirm_targets.is_empty()
+            || confirm_targets_with(confirm_targets, |target| {
+                probe_once_host(table, &candidate, target.host, target.ip, PROBE_PORT)
+            })
+            .0;
+        if confirm_ok {
+            on_event(AutoTuneEvent::CandidateDone {
+                step: total,
+                total,
+                name: "smart-ttl-calibrated",
+                passed: true,
+                detail: format!("calibrated fixed_ttl={cand_ttl} (syn-ack ttl={observed_ttl})"),
+            });
+            return Some(("smart-ttl-calibrated", candidate));
+        }
+    }
+    None
+}
+
 /// Full auto-tune run with multi-target confirmation and optional IPv6 check.
 pub fn run_autotune_multi_with_progress<F>(
     table: &FlowTable,
@@ -426,6 +512,7 @@ where
     });
     let mut tried: Vec<&'static str> = Vec::new();
     let mut winner: Option<(&'static str, DpiProfile)> = None;
+    let mut observed_ttl: Option<u8> = None;
     if diagnosis == Diagnosis::SniDpi {
         let ladder = strategy_ladder();
         let total = ladder.len();
@@ -433,8 +520,11 @@ where
             let step = idx + 1;
             tried.push(name);
             on_event(AutoTuneEvent::Testing { step, total, name });
-            let (primary_ok, primary_detail) =
-                probe_twice_detail(table, &candidate, primary_ip, PROBE_PORT);
+            let (primary_ok, primary_detail, probe_ttl) =
+                probe_twice_detail_with_ttl(table, &candidate, primary_ip, PROBE_PORT);
+            if observed_ttl.is_none() {
+                observed_ttl = probe_ttl;
+            }
             if !primary_ok {
                 on_event(AutoTuneEvent::CandidateDone {
                     step,
@@ -470,6 +560,23 @@ where
             if confirm_ok {
                 winner = Some((name, candidate));
                 break;
+            }
+        }
+        // Smart TTL calibration fallback: if the static ladder found no winner
+        // and we observed a server SYN-ACK TTL, sweep untried TTLs below distance.
+        if winner.is_none() {
+            if let Some(ttl) = observed_ttl {
+                if let Some(calibrated) = try_smart_ttl_calibration(
+                    table,
+                    primary_ip,
+                    confirm_targets,
+                    ttl,
+                    total,
+                    &mut on_event,
+                ) {
+                    tried.push(calibrated.0);
+                    winner = Some(calibrated);
+                }
             }
         }
     }
@@ -734,6 +841,73 @@ impl Drop for NetworkWatcher {
     }
 }
 
+/// Compute extra fixed-TTL calibration candidates strictly below the observed
+/// server hop distance (skipping TTLs already covered by the static ladder).
+pub fn smart_ttl_candidates(observed_server_ttl: u8) -> Vec<u8> {
+    let dist = server_distance(observed_server_ttl);
+    let max_ttl = dist.saturating_sub(1).min(15);
+    let mut out = Vec::new();
+    for ttl in 1..=max_ttl {
+        if !matches!(ttl, 2 | 3 | 4 | 5 | 8) {
+            out.push(ttl);
+        }
+    }
+    out
+}
+
+/// Build a 1200-byte RFC 9000 QUIC Version Negotiation trigger packet (long
+/// header with reserved GREASE version `0x0A0A0A0A`). Compliant UDP/443 QUIC
+/// servers answer immediately with a Version Negotiation packet (`ver = 0`).
+pub fn build_quic_vn_probe() -> Vec<u8> {
+    let mut pkt = vec![0u8; 1200];
+    pkt[0] = 0xC0; // Long header, fixed bit clear/set ok for VN trigger
+    pkt[1..5].copy_from_slice(&[0x0A, 0x0A, 0x0A, 0x0A]);
+    pkt[5] = 8; // DCID len
+    pkt[6..14].copy_from_slice(&[0x42, 0x59, 0x50, 0x52, 0x4F, 0x43, 0x01, 0x02]);
+    pkt[14] = 0; // SCID len
+    pkt
+}
+
+/// True when `bytes` is an RFC 9000 QUIC Version Negotiation packet
+/// (long header bit set + version field `0x00000000`).
+pub fn is_quic_vn_response(bytes: &[u8]) -> bool {
+    bytes.len() >= 7 && (bytes[0] & 0x80) != 0 && bytes[1..5] == [0, 0, 0, 0]
+}
+
+/// Probe whether UDP/443 QUIC reaches `ip:443` without DPI blocking.
+pub fn probe_quic_reachable(ip: IpAddr, port: u16, timeout: Duration) -> bool {
+    let bind_addr = match ip {
+        IpAddr::V4(_) => "0.0.0.0:0",
+        IpAddr::V6(_) => "[::]:0",
+    };
+    let Ok(socket) = UdpSocket::bind(bind_addr) else {
+        return false;
+    };
+    let _ = socket.set_read_timeout(Some(timeout));
+    let req = build_quic_vn_probe();
+    if socket.send_to(&req, SocketAddr::new(ip, port)).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    matches!(socket.recv_from(&mut buf), Ok((n, _)) if is_quic_vn_response(&buf[..n]))
+}
+
+/// Outcome of the optional QUIC reachability probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuicProbeOutcome {
+    Reachable,
+    Blocked,
+}
+
+/// Choose `QuicPolicy::PassThrough` when QUIC works cleanly (faster), or
+/// `QuicPolicy::DropInitial` when UDP/443 appears blocked/throttled.
+pub fn apply_quic_policy_decision(profile: &mut DpiProfile, outcome: QuicProbeOutcome) {
+    profile.quic_policy = match outcome {
+        QuicProbeOutcome::Reachable => QuicPolicy::PassThrough,
+        QuicProbeOutcome::Blocked => QuicPolicy::DropInitial,
+    };
+}
+
 /// Result of the optional UDP/STUN reachability check during Auto-Tune.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdpStunOutcome {
@@ -860,10 +1034,47 @@ mod tests {
     #[test]
     fn ladder_shape_lightest_first() {
         let ladder = strategy_ladder();
-        assert_eq!(ladder.len(), 19);
+        assert_eq!(ladder.len(), 20);
         assert_eq!(ladder[0].0, "tr-disorder-seqovl");
-        assert_eq!(ladder[18].0, "clean-sni-split");
+        assert_eq!(ladder[19].0, "clean-sni-split");
         assert_eq!(ladder[1].0, "tr-zapret-badseq");
+    }
+
+    #[test]
+    fn smart_ttl_and_quic_probe_decisions() {
+        // SYN-ACK TTL 40 -> distance 24 -> capped at 15, excluding static 2,3,4,5,8.
+        let cands = smart_ttl_candidates(40);
+        assert!(cands.contains(&1));
+        assert!(cands.contains(&6));
+        assert!(cands.contains(&15));
+        assert!(!cands.contains(&3));
+        assert!(!cands.contains(&8));
+
+        // QUIC VN trigger and responder test over loopback.
+        let probe = build_quic_vn_probe();
+        assert_eq!(probe.len(), 1200);
+        assert!(!is_quic_vn_response(&probe));
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind quic");
+        let port = server.local_addr().expect("addr").port();
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 1500];
+            if let Ok((_n, from)) = server.recv_from(&mut buf) {
+                let vn = [0x80u8, 0, 0, 0, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0];
+                let _ = server.send_to(&vn, from);
+            }
+        });
+        assert!(probe_quic_reachable(
+            IpAddr::from([127, 0, 0, 1]),
+            port,
+            Duration::from_millis(300)
+        ));
+        let _ = handle.join();
+
+        let mut p = DpiProfile::default();
+        apply_quic_policy_decision(&mut p, QuicProbeOutcome::Reachable);
+        assert_eq!(p.quic_policy, QuicPolicy::PassThrough);
+        apply_quic_policy_decision(&mut p, QuicProbeOutcome::Blocked);
+        assert_eq!(p.quic_policy, QuicPolicy::DropInitial);
     }
 
     #[test]

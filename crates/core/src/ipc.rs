@@ -93,6 +93,7 @@ pub enum Request {
     GetMetrics,
     GetLogs,
     RunAutoTune,
+    RunAutoTuneForRule { rule_id: String },
     Shutdown,
 }
 
@@ -204,6 +205,9 @@ mod tests {
             Request::GetMetrics,
             Request::GetLogs,
             Request::RunAutoTune,
+            Request::RunAutoTuneForRule {
+                rule_id: "discord".to_string(),
+            },
             Request::Shutdown,
         ];
         for (i, request) in requests.into_iter().enumerate() {

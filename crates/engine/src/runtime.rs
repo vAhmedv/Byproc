@@ -567,9 +567,43 @@ impl EngineState {
         }
     }
 
-    /// Start Auto-Tune on a background thread if not already running so IPC
-    /// callers (the native UI) never block and can poll live progress.
-    pub fn start_autotune_async(self: &Arc<Self>) -> String {
+    /// Replace only `rule_id`'s `DpiBypass` profile, persist atomically,
+    /// and reconcile capture. Other rules keep their independent profiles.
+    pub fn apply_profile_for_rule(&self, rule_id: &str, name: &str, profile: &DpiProfile) {
+        let mut config = self.read_config().clone();
+        let mut matched = false;
+        for rule in &mut config.rules {
+            if rule.id == rule_id {
+                if let RouteMode::DpiBypass(current) = &mut rule.mode {
+                    *current = profile.clone();
+                    matched = true;
+                }
+            }
+        }
+        if !matched {
+            return;
+        }
+        if let Err(e) = atomic_write_config(&self.config_path, &config) {
+            warn!(error = %e, rule_id = %rule_id, "failed to persist per-rule profile");
+            return;
+        }
+        {
+            let mut slot = match self.config.write() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *slot = config.clone();
+        }
+        self.tracker.set_rules(&config);
+        self.reconcile_capture();
+        self.diag.info(format!(
+            "per-rule profile applied: rule={rule_id} profile={name}"
+        ));
+    }
+
+    /// Start Auto-Tune targeting a single rule (`target_rule = Some(id)`) or
+    /// all `DpiBypass` rules (`None`).
+    pub fn start_autotune_async_for(self: &Arc<Self>, target_rule: Option<String>) -> String {
         {
             let mut prog = self.lock_progress();
             if prog.running {
@@ -586,7 +620,7 @@ impl EngineState {
         let spawned = std::thread::Builder::new()
             .name("byproc-autotune".to_string())
             .spawn(move || {
-                let summary = cloned.run_autotune_tracked();
+                let summary = cloned.run_autotune_tracked(target_rule.as_deref());
                 lock_string(&cloned.last_diagnosis).clone_from(&summary);
                 cloned.diag.info(format!("Auto-Tune done: {summary}"));
             });
@@ -598,6 +632,12 @@ impl EngineState {
             return msg;
         }
         "Auto-Tune başlatıldı...".to_string()
+    }
+
+    /// Start Auto-Tune on a background thread if not already running so IPC
+    /// callers (the native UI) never block and can poll live progress.
+    pub fn start_autotune_async(self: &Arc<Self>) -> String {
+        self.start_autotune_async_for(None)
     }
 
     /// Run classification + probe ladder now; applies and caches a winner.
@@ -614,14 +654,14 @@ impl EngineState {
             prog.started_at = Some(Instant::now());
             prog.last_elapsed_ms = 0;
         }
-        let summary = self.run_autotune_tracked();
+        let summary = self.run_autotune_tracked(None);
         lock_string(&self.last_diagnosis).clone_from(&summary);
         self.diag.info(format!("Auto-Tune done: {summary}"));
         summary
     }
 
-    fn run_autotune_tracked(&self) -> String {
-        let summary = self.run_autotune_inner();
+    fn run_autotune_tracked(&self, target_rule: Option<&str>) -> String {
+        let summary = self.run_autotune_inner(target_rule);
         let mut prog = self.lock_progress();
         prog.last_elapsed_ms = prog.started_at.map_or(0, |t| {
             u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
@@ -718,7 +758,7 @@ impl EngineState {
         }
     }
 
-    fn run_autotune_inner(&self) -> String {
+    fn run_autotune_inner(&self, target_rule: Option<&str>) -> String {
         let table = {
             let backend = self.lock_backend();
             backend.flow_table()
@@ -769,13 +809,19 @@ impl EngineState {
             crate::autotune::Diagnosis::SniDpi => {
                 match (outcome.winner_name, outcome.winner_profile) {
                     (Some(name), Some(mut profile)) => {
+                        self.maybe_configure_quic_policy(ip, &mut profile);
                         self.maybe_configure_udp_fake(&mut profile);
-                        self.apply_profile(name, &profile);
-                        let fingerprint = crate::autotune::network_fingerprint();
-                        self.network_cache.store(&fingerprint, name, &profile);
+                        if let Some(rule_id) = target_rule {
+                            self.apply_profile_for_rule(rule_id, name, &profile);
+                        } else {
+                            self.apply_profile(name, &profile);
+                            let fingerprint = crate::autotune::network_fingerprint();
+                            self.network_cache.store(&fingerprint, name, &profile);
+                        }
                         format!(
-                            "SNI DPI blocked; winner {name} in {}ms (udp_fake={}, tried: {})",
+                            "SNI DPI blocked; winner {name} in {}ms (quic={:?}, udp_fake={}, tried: {})",
                             outcome.elapsed_ms,
+                            profile.quic_policy,
                             profile.udp_fake.enabled,
                             outcome.tried.join(", ")
                         )
@@ -786,6 +832,27 @@ impl EngineState {
                     ),
                 }
             }
+        }
+    }
+
+    fn maybe_configure_quic_policy(&self, ip: std::net::IpAddr, profile: &mut DpiProfile) {
+        let reachable = crate::autotune::probe_quic_reachable(
+            ip,
+            crate::autotune::PROBE_PORT,
+            std::time::Duration::from_millis(500),
+        );
+        // Under active SNI DPI, a GREASE Version Negotiation probe carries NO
+        // SNI and can sail past middleboxes that still drop real QUIC Initials.
+        // Log the observation for diagnostics, but keep DropInitial safe.
+        profile.quic_policy = byproc_core::QuicPolicy::DropInitial;
+        if reachable {
+            self.diag.info(format!(
+                "QUIC probe: VN reachable ({ip}:443) — keeping drop_initial under active SNI DPI"
+            ));
+        } else {
+            self.diag.info(format!(
+                "QUIC probe: BLOCKED/TIMEOUT ({ip}:443) -> quic_policy=drop_initial"
+            ));
         }
     }
 
@@ -1049,6 +1116,9 @@ impl EngineState {
             Request::GetLogs => self.build_logs_response(),
             Request::RunAutoTune => Response::Ack {
                 message: self.start_autotune_async(),
+            },
+            Request::RunAutoTuneForRule { rule_id } => Response::Ack {
+                message: self.start_autotune_async_for(Some(rule_id.clone())),
             },
             Request::Shutdown => {
                 self.diag.info("shutdown requested via IPC");

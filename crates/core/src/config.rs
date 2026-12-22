@@ -295,6 +295,24 @@ pub struct DpiProfile {
     /// before them (zapret `fakedsplit`/`fakeddisorder` placement).
     #[serde(default)]
     pub fake_in_middle: bool,
+    /// Reserved for stateful full-flow TLS record fragmentation (defeats DPIs
+    /// that reassemble TCP streams but fail to reassemble multiple TLS records).
+    /// Intentionally inactive in the stateless handshake-only path to prevent
+    /// TCP sequence desync across subsequent packets.
+    #[serde(default)]
+    pub tlsrec: bool,
+    /// Shift the TCP ACK number backward on decoy fake segments (`badack`
+    /// fooling) so strict stacks ignore the decoy while stateless DPI parses it.
+    #[serde(default)]
+    pub badack: bool,
+    /// Optional reduced TCP receive window advertised on the outbound
+    /// `ClientHello` segments (`wsize`). `None` preserves the OS window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsize: Option<u16>,
+    /// Rewrite HTTP `Host:` header casing to `hOsT:` on port 80 requests
+    /// (valid RFC 9110 case-insensitive header name).
+    #[serde(default)]
+    pub hostcase: bool,
     /// Explicit fake strategy (Phase 3). `None` = legacy ttl/checksum combo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fake_mode: Option<FakeMode>,
@@ -335,6 +353,7 @@ impl DpiProfile {
             || self.wrong_checksum
             || self.md5sig
             || self.badts
+            || self.badack
     }
 }
 
@@ -352,6 +371,10 @@ impl Default for DpiProfile {
             fake_padding: None,
             badts: false,
             fake_in_middle: false,
+            tlsrec: false,
+            badack: false,
+            wsize: None,
+            hostcase: false,
             fake_mode: None,
             fake_repeats: default_one_u8(),
             reverse_order: false,
@@ -462,6 +485,10 @@ mode = { type = "wireguard", config = { config_path = 'C:\ProgramData\byproc\wg0
                 fake_padding: None,
                 badts: false,
                 fake_in_middle: false,
+                tlsrec: false,
+                badack: false,
+                wsize: None,
+                hostcase: false,
                 fake_mode: None,
                 fake_repeats: 1,
                 reverse_order: true, // legacy `out_of_order` alias in TOML above
@@ -522,6 +549,10 @@ mode = { type = "dpi_bypass", config = {} }
                 fake_padding: None,
                 badts: false,
                 fake_in_middle: false,
+                tlsrec: false,
+                badack: false,
+                wsize: None,
+                hostcase: false,
                 fake_mode: None,
                 fake_repeats: 1,
                 reverse_order: false,
@@ -672,6 +703,30 @@ mode = { type = "dpi_bypass", config = { fake_ttl = 3, fake_padding = 517, badts
         assert!(profile.badts);
         assert!(profile.fake_in_middle);
         assert!(profile.reverse_order);
+        assert!(profile.fake_enabled());
+        let serialized = cfg.to_toml_string().expect("serialize");
+        let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse");
+        assert_eq!(cfg, reparsed);
+    }
+
+    #[test]
+    fn tlsrec_badack_wsize_and_hostcase_parse_and_roundtrip() {
+        let toml = r#"
+[[rules]]
+id = "browser"
+name = "Browser"
+match_criteria = { type = "exact_name", exe_name = "brave.exe" }
+mode = { type = "dpi_bypass", config = { tlsrec = true, badack = true, wsize = 1, hostcase = true, split_http_host = true } }
+"#;
+        let cfg = AppConfig::from_toml_str(toml).expect("v0.2.5 DPI TOML must parse");
+        let RouteMode::DpiBypass(profile) = &cfg.rules[0].mode else {
+            panic!("expected dpi_bypass");
+        };
+        assert!(profile.tlsrec);
+        assert!(profile.badack);
+        assert_eq!(profile.wsize, Some(1));
+        assert!(profile.hostcase);
+        assert!(profile.split_http_host);
         assert!(profile.fake_enabled());
         let serialized = cfg.to_toml_string().expect("serialize");
         let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse");

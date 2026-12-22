@@ -50,8 +50,74 @@ const EXT_SERVER_NAME: u16 = 0x0000;
 const EXT_PADDING: u16 = 0x0015;
 const MAX_PADDED_CLIENT_HELLO: usize = 1400;
 const BADTS_SHIFT: u32 = 600_000;
+const BADACK_SHIFT: u32 = 66_000;
 const QUIC_LONG_HEADER_MASK: u8 = 0xC0;
 const QUIC_INITIAL_MIN_LEN: usize = 1200;
+
+/// Pool of harmless, high-traffic SNI hostnames used for decoy fake `ClientHello`s
+/// so middleboxes cannot fingerprint a single fixed decoy hostname.
+pub const BENIGN_FAKE_SNIS: [&str; 4] = [
+    "www.google.com",
+    "www.microsoft.com",
+    "www.cloudflare.com",
+    "www.w3.org",
+];
+
+/// Deterministically select a benign decoy SNI from [`BENIGN_FAKE_SNIS`].
+pub fn pick_benign_fake_sni(seed: u32) -> &'static str {
+    let idx = usize::try_from(seed).unwrap_or(0) % BENIGN_FAKE_SNIS.len();
+    BENIGN_FAKE_SNIS[idx]
+}
+
+/// Split a single valid TLS `ClientHello` record into two valid TLS records
+/// (`0x16 <ver> <len1> <part1>` + `0x16 <ver> <len2> <part2>`) at `split_rel`
+/// bytes inside the TCP payload (clamped inside the handshake body).
+pub fn split_tls_record(payload: &[u8], split_rel: usize) -> Option<Vec<u8>> {
+    if payload.len() < 7
+        || payload[0] != TLS_RECORD_HANDSHAKE
+        || payload[5] != TLS_HANDSHAKE_CLIENT_HELLO
+    {
+        return None;
+    }
+    let rec_len = usize::from(be_u16(payload, 3)?);
+    if rec_len + 5 != payload.len() || rec_len < 2 {
+        return None;
+    }
+    let body = &payload[5..];
+    // Convert payload-relative split offset into body-relative, keeping both records non-empty.
+    let body_split = split_rel.saturating_sub(5).clamp(1, body.len() - 1);
+    let (first, second) = body.split_at(body_split);
+    let len1 = u16::try_from(first.len()).ok()?;
+    let len2 = u16::try_from(second.len()).ok()?;
+    let mut out = Vec::with_capacity(payload.len() + 5);
+    out.push(TLS_RECORD_HANDSHAKE);
+    out.extend([payload[1], payload[2]]);
+    out.extend(len1.to_be_bytes());
+    out.extend(first);
+    out.push(TLS_RECORD_HANDSHAKE);
+    out.extend([payload[1], payload[2]]);
+    out.extend(len2.to_be_bytes());
+    out.extend(second);
+    Some(out)
+}
+
+/// Rewrite the first HTTP `Host:` header name inside the header section
+/// (before `\r\n\r\n`) to `hOsT:` (same length, valid RFC 9110 case-insensitive
+/// header name). Returns `true` if rewritten.
+fn apply_hostcase(buf: &mut [u8]) -> bool {
+    let header_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(buf.len());
+    let Some(pos) = buf[..header_end]
+        .windows(5)
+        .position(|w| w.eq_ignore_ascii_case(b"host:"))
+    else {
+        return false;
+    };
+    buf[pos..pos + 5].copy_from_slice(b"hOsT:");
+    true
+}
 
 /// Apply `profile` to one outbound IP packet.
 pub fn process_packet(packet: &[u8], profile: &DpiProfile) -> PacketAction {
@@ -452,6 +518,10 @@ fn process_tcp(
     // Always split TLS ClientHello regardless of max_payload: modern Chromium /
     // Electron apps (Discord) send 1400-1800 B post-quantum ClientHellos
     // (X25519MLKEM768) that exceed legacy max_payload = 1200 configs.
+    // Note: `tlsrec` (split_tls_record) adds +5 bytes to the TCP payload and
+    // therefore requires stateful per-flow seq/ack rewriting; it is kept as a
+    // pure helper for future full-flow modes and intentionally NOT injected in
+    // this stateless handshake-only path to prevent TCP sequence desync.
     if is_tls_client_hello && profile.split_sni {
         let boundaries = resolve_tls_boundaries(payload, profile, payload_start);
         return build_action(packet, ip, &tcp, &boundaries, profile, server_distance);
@@ -466,6 +536,13 @@ fn process_tcp(
     if profile.split_http_host && tcp.dst_port == 80 {
         if let Some(split_rel) = find_http_host_split(payload, profile) {
             let boundaries = vec![payload_start + split_rel];
+            if profile.hostcase {
+                let mut work = packet.to_vec();
+                if apply_hostcase(&mut work[payload_start..ip.total_len]) {
+                    fix_checksums(&mut work, ip);
+                    return build_action(&work, ip, &tcp, &boundaries, profile, server_distance);
+                }
+            }
             return build_action(packet, ip, &tcp, &boundaries, profile, server_distance);
         }
     }
@@ -581,12 +658,17 @@ fn build_action(
 
 /// Resolved decoy-fake parameters for one packet treatment.
 #[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent decoy-fooling flags resolved from DpiProfile"
+)]
 struct ResolvedFake {
     ttl: Option<u8>,
     seq_offset: i32,
     corrupt_checksum: bool,
     md5sig: bool,
     badts: bool,
+    badack: bool,
     fake_padding: Option<usize>,
 }
 
@@ -607,6 +689,7 @@ fn resolve_fake(profile: &DpiProfile, server_distance: Option<u8>) -> Option<Res
             corrupt_checksum: profile.wrong_checksum,
             md5sig: profile.md5sig,
             badts: profile.badts,
+            badack: profile.badack,
             fake_padding: profile.fake_padding,
         }),
         Some(FakeMode::FixedTtl(ttl)) => Some(ResolvedFake {
@@ -615,6 +698,7 @@ fn resolve_fake(profile: &DpiProfile, server_distance: Option<u8>) -> Option<Res
             corrupt_checksum: profile.wrong_checksum,
             md5sig: profile.md5sig,
             badts: profile.badts,
+            badack: profile.badack,
             fake_padding: profile.fake_padding,
         }),
         Some(FakeMode::WrongSeq { offset }) => Some(ResolvedFake {
@@ -623,6 +707,7 @@ fn resolve_fake(profile: &DpiProfile, server_distance: Option<u8>) -> Option<Res
             corrupt_checksum: profile.wrong_checksum,
             md5sig: profile.md5sig,
             badts: profile.badts,
+            badack: profile.badack,
             fake_padding: profile.fake_padding,
         }),
         Some(FakeMode::WrongChecksum) => Some(ResolvedFake {
@@ -631,6 +716,7 @@ fn resolve_fake(profile: &DpiProfile, server_distance: Option<u8>) -> Option<Res
             corrupt_checksum: true,
             md5sig: profile.md5sig,
             badts: profile.badts,
+            badack: profile.badack,
             fake_padding: profile.fake_padding,
         }),
         None if profile.fake_enabled() => Some(ResolvedFake {
@@ -639,6 +725,7 @@ fn resolve_fake(profile: &DpiProfile, server_distance: Option<u8>) -> Option<Res
             corrupt_checksum: profile.wrong_checksum,
             md5sig: profile.md5sig,
             badts: profile.badts,
+            badack: profile.badack,
             fake_padding: profile.fake_padding,
         }),
         None => None,
@@ -821,8 +908,27 @@ fn apply_badts(fake: &mut [u8], tcp_offset: usize, tcp_header_len: usize) {
     }
 }
 
-/// Benign decoy: real first-segment headers + a harmless `www.example.com`
-/// `ClientHello` (never the real target `SNI`), with resolved fake spoofing.
+/// Build a decoy TLS 1.2 `ClientHello` with randomized 32-byte `Random`
+/// (bytes `11..43`) derived deterministically from `seed` (zero extra deps).
+pub fn build_randomized_fake_payload(sni: &str, target_len: Option<usize>, seed: u32) -> Vec<u8> {
+    let mut payload = build_client_hello_payload_padded(sni, target_len);
+    if payload.len() >= 43 {
+        let mut state = seed ^ 0xA5A5_5A5A;
+        if state == 0 {
+            state = 0x9E37_79B9;
+        }
+        for byte in &mut payload[11..43] {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *byte = u8::try_from(state >> 24).unwrap_or_default();
+        }
+    }
+    payload
+}
+
+/// Benign decoy: real first-segment headers + a rotating harmless SNI from
+/// [`BENIGN_FAKE_SNIS`] with fresh `Random` bytes (never the target SNI).
 fn build_benign_fake(
     first_segment: &[u8],
     ip: &IpInfo,
@@ -832,13 +938,21 @@ fn build_benign_fake(
     let tcp_offset = ip.header_len;
     let payload_start = tcp_offset + tcp.header_len;
     let mut fake = first_segment[..payload_start].to_vec();
-    fake.extend(build_client_hello_payload_padded(
-        "www.example.com",
-        spec.fake_padding,
-    ));
     let seq = be_u32(&fake, tcp_offset + 4)?;
+    let ack = be_u32(&fake, tcp_offset + 8)?;
+    let seed = seq ^ ack.rotate_left(13) ^ u32::from(tcp.src_port);
+    let decoy_sni = pick_benign_fake_sni(seed);
+    fake.extend(build_randomized_fake_payload(
+        decoy_sni,
+        spec.fake_padding,
+        seed,
+    ));
     let shifted = seq.wrapping_add(spec.seq_offset.cast_unsigned());
     fake[tcp_offset + 4..tcp_offset + 8].copy_from_slice(&shifted.to_be_bytes());
+    if spec.badack {
+        let bad_ack = ack.wrapping_sub(BADACK_SHIFT);
+        fake[tcp_offset + 8..tcp_offset + 12].copy_from_slice(&bad_ack.to_be_bytes());
+    }
     if spec.badts {
         apply_badts(&mut fake, tcp_offset, tcp.header_len);
     }
@@ -919,6 +1033,9 @@ fn split_tcp(
         seg[tcp_offset + 4..tcp_offset + 8].copy_from_slice(&seq.to_be_bytes());
         if idx + 1 < starts.len() {
             seg[tcp_offset + 13] &= !0x08; // PSH only on the final segment
+        }
+        if let Some(win) = profile.wsize {
+            seg[tcp_offset + 14..tcp_offset + 16].copy_from_slice(&win.to_be_bytes());
         }
         set_ip_total_len(&mut seg, ip);
         fix_checksums(&mut seg, ip);
@@ -1446,7 +1563,12 @@ mod tests {
         for fake in &out[..3] {
             let payload = payload_of(&fake.bytes);
             let (start, end) = find_sni_span(payload).expect("fake has SNI");
-            assert_eq!(&payload[start..end], b"www.example.com");
+            let sni = std::str::from_utf8(&payload[start..end]).expect("ascii sni");
+            assert!(
+                BENIGN_FAKE_SNIS.contains(&sni),
+                "unexpected decoy sni: {sni}"
+            );
+            assert_ne!(sni, "discord.com");
             assert_eq!(fake.bytes[8], 4, "IPv4 TTL");
             assert!(transport_checksum_valid(&fake.bytes));
         }
@@ -1481,7 +1603,9 @@ mod tests {
         let rec_len = usize::from(be_u16(fake_payload, 3).expect("record len"));
         assert_eq!(rec_len + 5, fake_payload.len(), "TLS record length valid");
         let (start, end) = find_sni_span(fake_payload).expect("SNI present");
-        assert_eq!(&fake_payload[start..end], b"www.example.com");
+        let sni = std::str::from_utf8(&fake_payload[start..end]).expect("ascii sni");
+        assert!(BENIGN_FAKE_SNIS.contains(&sni));
+        assert_ne!(sni, "discord.com");
         assert!(transport_checksum_valid(&out[0].bytes));
         // Real segments stay unpadded.
         let real_len = payload_of(&out[1].bytes).len() + payload_of(&out[2].bytes).len();
@@ -1554,7 +1678,9 @@ mod tests {
         assert_eq!(payload_of(&out[0].bytes).len(), 2, "first real segment");
         let fake_payload = payload_of(&out[1].bytes);
         let (s, e) = find_sni_span(fake_payload).expect("middle packet is decoy");
-        assert_eq!(&fake_payload[s..e], b"www.example.com");
+        let sni = std::str::from_utf8(&fake_payload[s..e]).expect("ascii sni");
+        assert!(BENIGN_FAKE_SNIS.contains(&sni));
+        assert_ne!(sni, "discord.com");
         assert_eq!(
             payload_of(&out[2].bytes).len(),
             payload_of(&packet).len() - 2
@@ -1579,7 +1705,9 @@ mod tests {
             "second segment emitted first"
         );
         let (s, e) = find_sni_span(payload_of(&out[1].bytes)).expect("middle packet is decoy");
-        assert_eq!(&payload_of(&out[1].bytes)[s..e], b"www.example.com");
+        let sni = std::str::from_utf8(&payload_of(&out[1].bytes)[s..e]).expect("ascii sni");
+        assert!(BENIGN_FAKE_SNIS.contains(&sni));
+        assert_ne!(sni, "discord.com");
         assert_eq!(payload_of(&out[2].bytes).len(), 2, "first segment last");
     }
 
@@ -1657,8 +1785,90 @@ mod tests {
         };
         let sum = summarize_packet(&out[0].bytes).expect("fake summarizes");
         assert_eq!(sum.tcp_options_len, 20, "MD5 option block");
-        assert_eq!(sum.sni.as_deref(), Some("www.example.com"));
+        let sni = sum.sni.as_deref().expect("benign sni");
+        assert!(BENIGN_FAKE_SNIS.contains(&sni));
+        assert_ne!(sni, "discord.com");
         assert_eq!(sum.ttl, 3);
+    }
+
+    #[test]
+    fn tlsrec_splits_client_hello_into_two_valid_tls_records() {
+        // Pure helper contract: splits one ClientHello record into two valid
+        // TLS records whose reassembled body equals the original (kept pure
+        // until stateful seq/ack rewriting is added in full-flow mode).
+        let orig = client_hello_payload("discord.com");
+        let rec = split_tls_record(&orig, 60).expect("split_tls_record succeeds");
+        assert_eq!(
+            rec.len(),
+            orig.len() + 5,
+            "adds one 5-byte TLS record header"
+        );
+        assert_eq!(rec[0], TLS_RECORD_HANDSHAKE);
+        let len1 = usize::from(be_u16(&rec, 3).expect("len1"));
+        let r2 = 5 + len1;
+        assert_eq!(rec[r2], TLS_RECORD_HANDSHAKE);
+        let len2 = usize::from(be_u16(&rec, r2 + 3).expect("len2"));
+        assert_eq!(r2 + 5 + len2, rec.len());
+        let mut body = rec[5..r2].to_vec();
+        body.extend(&rec[r2 + 5..]);
+        assert_eq!(body, orig[5..], "reassembled TLS body matches original");
+        // Stateless process_packet must NOT alter total TCP payload length (no seq desync).
+        let packet = tcp_packet_with_payload(&orig, false);
+        let mut profile = test_profile();
+        profile.tlsrec = true;
+        let PacketAction::Send(out) = process_packet(&packet, &profile) else {
+            panic!("expected Send");
+        };
+        let total_out: usize = out.iter().map(|p| payload_of(&p.bytes).len()).sum();
+        assert_eq!(total_out, orig.len(), "TCP stream length stays exact");
+        // Truncated/short payloads safely return None without panicking.
+        assert!(split_tls_record(&orig[..6], 1).is_none());
+    }
+
+    #[test]
+    fn badack_and_wsize_modify_expected_header_fields() {
+        let packet = tcp_packet_with_payload(&client_hello_payload("discord.com"), false);
+        let mut profile = test_profile();
+        profile.badack = true;
+        profile.wsize = Some(4096);
+        let PacketAction::Send(out) = process_packet(&packet, &profile) else {
+            panic!("expected Send");
+        };
+        assert_eq!(out.len(), 3, "1 fake + 2 segments");
+        let fake_ip = parse_ip(&out[0].bytes).expect("fake parses");
+        let fake_ack = be_u32(&out[0].bytes, fake_ip.header_len + 8).expect("ack");
+        assert_eq!(fake_ack, 0u32.wrapping_sub(BADACK_SHIFT));
+        assert!(transport_checksum_valid(&out[0].bytes));
+        for seg in &out[1..] {
+            let ip = parse_ip(&seg.bytes).expect("seg parses");
+            let win = be_u16(&seg.bytes, ip.header_len + 14).expect("win");
+            assert_eq!(win, 4096);
+            assert!(transport_checksum_valid(&seg.bytes));
+        }
+    }
+
+    #[test]
+    fn hostcase_rewrites_http_host_header_preserving_length() {
+        let mut profile = test_profile();
+        profile.split_http_host = true;
+        profile.hostcase = true;
+        profile.split_sni = false;
+        let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\nhost: body".to_vec();
+        let mut packet = tcp_packet_with_payload(&request, false);
+        let ip = parse_ip(&packet).expect("parses");
+        packet[ip.header_len + 2..ip.header_len + 4].copy_from_slice(&80u16.to_be_bytes());
+        fix_checksums(&mut packet, &ip);
+        let PacketAction::Send(out) = process_packet(&packet, &profile) else {
+            panic!("expected Send");
+        };
+        let mut joined = payload_of(&out[0].bytes).to_vec();
+        joined.extend(payload_of(&out[1].bytes));
+        assert_eq!(
+            joined,
+            b"GET / HTTP/1.1\r\nhOsT: example.com\r\n\r\nhost: body"
+        );
+        assert!(transport_checksum_valid(&out[0].bytes));
+        assert!(transport_checksum_valid(&out[1].bytes));
     }
 
     #[test]
