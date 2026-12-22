@@ -9,11 +9,15 @@
 //! Rule matching itself stays in `byproc-core` (`RuleMatcher`); trackers
 //! only supply snapshots and ancestor chains.
 
+#[cfg(windows)]
 use crate::sys;
 use byproc_core::{AppConfig, AppRule, ProcessSnapshot, RuleMatcher, RunningApp};
 use std::collections::{HashMap, HashSet};
+#[cfg(windows)]
 use std::path::PathBuf;
-use std::sync::{Mutex, RwLock};
+#[cfg(windows)]
+use std::sync::Mutex;
+use std::sync::RwLock;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SocketCounts {
@@ -212,18 +216,21 @@ impl ProcessTracker for MockProcessTracker {
 // Live Windows tracker
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 #[derive(Debug, Clone)]
 struct CachedProcess {
     snapshot: ProcessSnapshot,
     creation_ticks: Option<u64>,
 }
 
+#[cfg(windows)]
 #[derive(Debug)]
 pub struct WindowsProcessTracker {
     cache: Mutex<HashMap<u32, CachedProcess>>,
     matcher: RwLock<RuleMatcher>,
 }
 
+#[cfg(windows)]
 impl WindowsProcessTracker {
     pub fn new(rules: Vec<AppRule>) -> Self {
         Self {
@@ -366,6 +373,7 @@ impl WindowsProcessTracker {
     }
 }
 
+#[cfg(windows)]
 impl ProcessTracker for WindowsProcessTracker {
     fn snapshot(&self) -> Vec<ProcessSnapshot> {
         self.refresh()
@@ -537,6 +545,7 @@ mod tests {
         assert!(resolved.matched_rule.is_none());
     }
 
+    #[cfg(windows)]
     #[test]
     fn windows_tracker_resolves_self_and_sockets() {
         use std::io::{Read, Write};

@@ -8,14 +8,14 @@
 
 # Byproc
 
-**Saf Rust ile yazılmış, Windows 10/11 (x64) için sıfır şişkinlikli, yalnızca seçili uygulamalara dokunan split-tunnel ve DPI-bypass aracı.**
+**Saf Rust ile yazılmış, Windows 10/11 (x64) ve Linux (x86_64) için sıfır şişkinlikli, yalnızca seçili uygulamalara dokunan split-tunnel ve DPI-bypass aracı.**
 
 <p>
-  <a href="https://github.com/vAhmedv/Byproc/releases/latest"><strong>İndir (Byproc.exe) »</strong></a>
+  <a href="https://github.com/vAhmedv/Byproc/releases/latest"><strong>İndir (Windows &amp; Linux) »</strong></a>
   &nbsp;·&nbsp;
-  <a href="#30-saniyede-kurulum">Kurulum</a>
+  <a href="#30-saniyede-kurulum-windows">Windows Kurulum</a>
   &nbsp;·&nbsp;
-  <a href="#arayüz-rehberi">Arayüz</a>
+  <a href="#linux-kurulumu-tek-komut">Linux Kurulum</a>
   &nbsp;·&nbsp;
   <a href="#sorun-giderme">Sorun Giderme</a>
   &nbsp;·&nbsp;
@@ -24,15 +24,16 @@
 
 <p>
   <a href="https://github.com/vAhmedv/Byproc/releases/latest"><img src="https://img.shields.io/github/v/release/vAhmedv/Byproc?style=flat-square&label=release&color=2563EB" alt="Release"></a>
-  <a href="#teknoloji-yığını"><img src="https://img.shields.io/badge/Rust-saf%20std%20%2B%20Win32-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Written in Rust"></a>
-  <a href="#30-saniyede-kurulum"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64"></a>
-  <a href="https://github.com/vAhmedv/Byproc/releases/latest"><img src="https://img.shields.io/badge/boyut-3.63%20MiB%20tek%20dosya-059669?style=flat-square" alt="Binary size"></a>
+  <a href="#teknoloji-yığını"><img src="https://img.shields.io/badge/Rust-saf%20std%20%2B%20native-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Written in Rust"></a>
+  <a href="#30-saniyede-kurulum-windows"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64"></a>
+  <a href="#linux-kurulumu-tek-komut"><img src="https://img.shields.io/badge/Linux-x86__64%20(statik%20musl)-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux x86_64"></a>
+  <a href="https://github.com/vAhmedv/Byproc/releases/latest"><img src="https://img.shields.io/badge/boyut-3.6%20MiB%20Win%20%7C%202.3%20MiB%20Linux-059669?style=flat-square" alt="Binary size"></a>
   <a href="#kaynaktan-derleme-ve-geliştirme"><img src="https://img.shields.io/badge/tests-126%2F126%20geçti-16A34A?style=flat-square" alt="Tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/lisans-MIT-64748B?style=flat-square" alt="MIT License"></a>
 </p>
 
-<img src="docs/assets/byproc-ui.png" alt="Byproc v0.2.7 Yönetim Arayüzü" width="720">
-<p><em>Byproc v0.2.7 — saf Rust + native Win32 arayüzü, Electron/WebView içermez.</em></p>
+<img src="docs/assets/byproc-ui.png" alt="Byproc Yönetim Arayüzü" width="720">
+<p><em>Byproc — saf Rust + native Win32 arayüzü (Windows) ve statik 2.28 MiB nftables/NFQUEUE motoru (Linux). Electron/WebView içermez.</em></p>
 
 </div>
 
@@ -46,16 +47,16 @@
 | Metrik | Değer |
 |---|---|
 | **Dil ve Çekirdek** | **%100 Saf Rust** (`std::thread` + minimal `windows-sys`) |
-| **Paket Boyutu** | **`3.63 MiB`** tek dosyalık portable `Byproc.exe` |
-| **Boşta Kaynak Tüketimi** | **%0 CPU** (`GetMessageW` uyku döngüsü, sistem tepsisi varsayılan olarak kapalı) |
+| **Paket Boyutu** | **Windows:** `3.62 MiB` (`Byproc.exe`) · **Linux:** `2.28 MiB` (statik `musl` ELF, ~2.4 MB RAM) |
+| **Boşta Kaynak Tüketimi** | **%0 CPU** (Windows `GetMessageW` uyku döngüsü, Linux `systemd` + `ct original packets 1-6`) |
 | **Oyun / Liste Dışı Trafik** | **0 dokunuş** (çekirdekte doğrudan geçiş, kullanıcı alanına alınmaz) |
-| **Kapalıyken Sürücü Ayak İzi** | **`sc.exe query WinDivert == 1060`** (anti-cheat dostu, tam kaldırma) |
+| **Kapalıyken Ayak İzi** | **Windows:** `sc.exe query WinDivert == 1060` · **Linux:** `table inet byproc` tamamen silinir |
 | **Otomatik Profil Tarama** | **20 adaylı** merdiven + **Smart TTL** + çoklu hedef doğrulama |
 | **Test Kapsamı** | **`126 / 126`** birim & entegrasyon testi, **0 clippy uyarısı** |
 
 ---
 
-## 30 Saniyede Kurulum
+## 30 Saniyede Kurulum (Windows)
 
 PowerShell betiği, `.bat` dosyası veya manuel DNS ayarı **gerekmez**:
 
@@ -72,6 +73,47 @@ Arayüzdeki **`Kaldır`** düğmesine tıklayın. `ByprocService` ve `WinDivert`
 
 ---
 
+## Linux Kurulumu (Tek Komut)
+
+`x86_64` üzerinde dış `.so` veya `libnetfilter_queue` bağımlılığı olmayan **2.28 MiB** statik `musl` ikilisi olarak çalışır. `WinDivert` gibi sürücü gerekmez; çekirdek içi **`nftables` + `NFQUEUE` + `SO_MARK` raw socket** ve **`systemd`** (`CAP_NET_ADMIN` + `CAP_NET_RAW`) kullanır. `/etc/resolv.conf` ve sistem ağ ayarları **asla değiştirilmez**.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vAhmedv/Byproc/main/scripts/install-linux.sh | sudo bash
+```
+
+Script son sürümü GitHub'dan indirir, **SHA-256** doğrulamasını yapar, atomik olarak `/usr/local/bin/byproc-engine` (+ `/usr/local/bin/byproc` kısayolu) altına kurar ve `byproc.service` hizmetini başlatır. Güncellemek için aynı komutu tekrar çalıştırmanız yeterlidir.
+
+### Dağıtım Uyumluluğu
+| Dağıtım (`x86_64`) | Durum | Not |
+|---|---|---|
+| **Debian / Ubuntu / Mint / Pop!_OS** | ✅ Hazır | `nftables` (+ opsiyonel `DoH` için `curl`) |
+| **Fedora / openSUSE** | ✅ Hazır | Mutlak `nft` yolu otomatik algılanır |
+| **Arch / Manjaro / CachyOS / EndeavourOS** | ✅ Hazır | `/usr/bin/nft` + Discord/Canary/PTB kuralları |
+| **Alpine / Void / Artix (`systemd`'siz)** | ⚠️ Elle | İkili kurulur; `sudo byproc --console` ile çalışır |
+| **ARM64 (Raspberry Pi, Asahi)** | ❌ Hazır ikili yok | Kaynaktan derleme gerekir |
+
+### CLI Kullanımı
+```bash
+sudo byproc status          # durum, aktif profil, DNS bilgisi
+sudo byproc metrics         # kural bazlı paket/hata sayaçları
+sudo byproc autotune        # ISS taramasını yeniden çalıştır
+sudo byproc rules           # kayıtlı kuralları listele
+sudo byproc add firefox     # yeni uygulama ekle (aktif profili devralır)
+sudo byproc toggle firefox  # kuralı aç / kapat
+sudo byproc remove firefox  # kuralı sil
+sudo byproc pause           # duraklat (nftables tablosu silinir)
+sudo byproc resume          # devam et
+sudo byproc logs            # canlı tanılama günlükleri
+sudo byproc apps            # çalışan uygulamaları listele
+
+# Kaldırma (sıfır ayak izi):
+sudo /usr/local/bin/byproc-engine --uninstall-service && sudo rm -f /usr/local/bin/byproc /usr/local/bin/byproc-engine
+```
+
+> **Linux canlı doğrulama:** WSL2 Debian (`6.18.33.2`) üzerinde `tr-disorder-seqovl` **618 ms** içinde bulundu, `discord.com` **HTTP 200** döndü, `force_doh` (`dns_nat` yönlendirme) `/etc/resolv.conf`'a dokunmadan çalıştı, listelenmemiş süreç (`python3`) engelli kaldı ve kapanışta `table inet byproc` + socket temizlendi (~2.4 MB RAM).
+
+---
+
 ## Teknoloji Yığını
 
 Byproc performans, düşük bellek kullanımı ve sıfır şişkinlik hedefiyle **baştan sona Rust** ile yazılmıştır. Ağır framework'ler (`Electron`, `WebView2`, `tokio` full, `reqwest`, `openssl`, `rustls`) **bilerek kullanılmamıştır**.
@@ -80,10 +122,10 @@ Byproc performans, düşük bellek kullanımı ve sıfır şişkinlik hedefiyle 
 |---|---|---|
 | **Dil** | **Rust** (Edition 2021, MSVC) | Bellek güvenliği, sıfır GC duraklaması, küçük statik binary (`opt-level = "z"`, `lto = true`, `strip = true`) |
 | **Çekirdek (`byproc-core`)** | Saf Rust (`serde`, `toml`, `serde_json`) | Sıfır OS/async bağımlılığı; kural eşleştirici, IPC v1.4, DPI motoru ve DNS wire-format modülleri |
-| **Motor (`byproc-engine`)** | `std::thread` + `windows-sys` + `windows-service` | Sessiz Windows hizmeti (`ByprocService`), hızlı PID/süreç takipçisi, dinamik **WinDivert 2.2.2-A** FFI, WinHTTP DoH |
-| **Arayüz (`Byproc.exe`)** | Native **Win32 GDI** + `tray-icon` | Per-Monitor V2 DPI duyarlı, çift tamponlu, özel çizimli pencere; isteğe bağlı sistem tepsisi |
-| **Süreçler Arası İletişim** | SDDL korumalı **Named Pipe** | `\\.\pipe\byproc-ipc` üzerinden JSON-lines protokolü (`v1.4`) |
-| **Paket Filtresi** | **WinDivert 2.2.2-A** (SHA256 pinli) | Yalnızca seçili süreçlere ait akışları yönlendirir; `scripts/fetch-windivert.ps1` ile indirilir |
+| **Motor (`byproc-engine`)** | `std::thread` + `windows-sys` / `libc` | Windows: `ByprocService` + **WinDivert 2.2.2-A** + WinHTTP DoH · Linux: `systemd` + **`nftables`/`NFQUEUE`** + `/proc` + `curl` DoH |
+| **Arayüz (`Byproc.exe` / CLI)** | Native **Win32 GDI** + Unix CLI | Windows: Per-Monitor V2 DPI duyarlı pencere + opsiyonel tepsi · Linux: tek ikilide `byproc status/add/autotune/...` |
+| **Süreçler Arası İletişim** | Named Pipe / Unix Domain Socket | Windows: `\\.\pipe\byproc-ipc` (SDDL) · Linux: `/run/byproc/byproc.sock` (`0660`) — JSON-lines v1.4 |
+| **Paket Filtresi** | **WinDivert 2.2.2-A** / **`nftables` + `NFQUEUE`** | Yalnızca seçili akışlara / ilk 1–6 pakete (`ct original packets 1-6`) dokunur |
 
 ---
 
@@ -96,7 +138,7 @@ Byproc performans, düşük bellek kullanımı ve sıfır şişkinlik hedefiyle 
 | **Windows DNS / Registry / `hosts` değişikliği** | ✅ **Hiçbirine dokunmaz** | ❌ Route/DNS değişir | ❌ Çoğunlukla DNS değiştirir |
 | **Otomatik ISS profil bulma (Auto-Tune)** | ✅ **20 aday + Smart TTL** | — | ❌ Manuel `.bat` denemesi |
 | **Oturum içi kendi kendine kurtarma (Auto-Heal)** | ✅ **Evet** | — | ❌ Hayır |
-| **Tek dosya / kurulum boyutu** | 🚀 **`3.63 MiB` (Rust)** | 📦 50–150+ MB | 📦 Çoklu dosya + `.bat` |
+| **Tek dosya / kurulum boyutu** | 🚀 **`3.62 MiB` (Rust)** | 📦 50–150+ MB | 📦 Çoklu dosya + `.bat` |
 
 ---
 
@@ -214,7 +256,8 @@ Yapılandırma örneği: [config.example.toml](config.example.toml) · CLI: `byp
 - [x] **v0.1.0:** Süreç-bazlı DPI-bypass çekirdeği, Auto-Tune, Named Pipe IPC, SCM hizmeti.
 - [x] **v0.2.0 – v0.2.2:** Sessiz `ByprocService`, tek dosyalık `Byproc.exe`, canlı ilerleme + `DiagLog`, çoklu hedef Auto-Tune, `NODATA`/`AAAA`/`HTTPS` DoH düzeltmesi, Auto-Heal ve uygulama içi **`Hizmeti Güncelle`**.
 - [x] **v0.2.3 – v0.2.4:** Ses/WebRTC (`udp_fake`) Auto-Tune, **`Çakışmayı Çöz`**, 7 hazır şablonlu **`Hızlı Ekle ▾`** ve kod denetimi düzeltmeleri.
-- [x] **v0.2.5 – v0.2.7 (mevcut):** Yenilenmiş DPI-duyarlı native Win32 arayüz, yeni Kırılan Zincir `.exe`/pencere/başlık/tepsi simgesi, 20 adaylı Auto-Tune + Smart TTL, dönen sahte SNI + TLS `Random`, `badack`/`wsize`/`hostcase`, kural bazlı Auto-Tune (**`Tara`**), IPv6 DoH yedekleri, yeniden boyama ve açılış yarışı düzeltmeleri.
+- [x] **v0.2.5 – v0.2.7:** Yenilenmiş DPI-duyarlı native Win32 arayüz, yeni Kırılan Zincir `.exe`/pencere/başlık/tepsi simgesi, 20 adaylı Auto-Tune + Smart TTL, dönen sahte SNI + TLS `Random`, `badack`/`wsize`/`hostcase`, kural bazlı Auto-Tune (**`Tara`**), IPv6 DoH yedekleri, yeniden boyama ve açılış yarışı düzeltmeleri.
+- [x] **v0.3.0 (mevcut):** **Linux (`x86_64`) desteği** — 2.28 MiB statik `musl` ikilisi, `nftables` + `NFQUEUE` + `SO_MARK` raw socket motoru, `/proc` süreç & soket-inode önbelleği, Unix Domain Socket IPC, `DoH` (`dns_nat` yönlendirme), `NETLINK_ROUTE` ağ izleyici, `systemd` servisi, tek ikilide `byproc` CLI ve `install-linux.sh` tek komut kurulumu.
 - [ ] **Faz 4:** Uygulama bazında `SOCKS5` / `HTTP Proxy` / `WireGuard` akış yönlendirme (DPI ile aşılamayan IP engelleri için).
 
 ---

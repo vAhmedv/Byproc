@@ -9,17 +9,24 @@
 //! `DoH`; stopping the engine removes the diversion instantly (handles
 //! closed, driver gone, system back to its previous behavior).
 
+#[cfg(windows)]
 use crate::diag::DiagLog;
+#[cfg(windows)]
 use crate::windivert::{send_packet, WinDivertDll, WindivertAddress};
 use byproc_core::dpi::{extract_flow_key, udp_payload};
 use byproc_core::DnsMode;
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::net::{IpAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use tracing::{info, warn};
+#[cfg(windows)]
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
     WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_NO_PROXY,
@@ -52,6 +59,7 @@ impl DnsStatus {
 }
 
 /// One diverted DNS query handed from the NETWORK thread to the worker.
+#[cfg(windows)]
 #[derive(Debug, Clone)]
 pub struct DnsJob {
     pub packet: Vec<u8>,
@@ -61,6 +69,7 @@ pub struct DnsJob {
 const DNS_PORT: u16 = 53;
 const CACHE_TTL: Duration = Duration::from_secs(120);
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+#[cfg(windows)]
 const DOH_TIMEOUT_MS: i32 = 1500;
 
 /// DNS record type constants used for per-type `DoH` queries and cache keys.
@@ -101,7 +110,7 @@ pub fn rewrite_dns_id(wire: &[u8], query_id: u16) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn dns_rcode_and_ancount(wire: &[u8]) -> (u8, u16) {
+pub(crate) fn dns_rcode_and_ancount(wire: &[u8]) -> (u8, u16) {
     if wire.len() < 12 {
         return (0, 0);
     }
@@ -752,6 +761,7 @@ pub fn doh_resolve_qtype(name: &str, qtype: u16) -> DohResult {
 /// Registry, adapter DNS, `hosts`, or routes. Called only when `AutoDoh` or
 /// `ForceDoh` activates so stale poisoned entries cached prior to startup
 /// (such as TTNET's `195.175.254.2` / `2a01:358:4014:a00::3`) are discarded.
+#[cfg(windows)]
 pub fn flush_system_dns_cache() -> bool {
     use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -780,13 +790,20 @@ pub fn flush_system_dns_cache() -> bool {
     ok
 }
 
+#[cfg(unix)]
+pub fn flush_system_dns_cache() -> bool {
+    false
+}
+
 /// Resolve IPv4 (`A`) records via encrypted `DoH` (`1.1.1.1` -> `9.9.9.9` -> `8.8.8.8` -> `1.0.0.1`).
 pub fn doh_resolve(name: &str) -> Vec<IpAddr> {
     doh_resolve_qtype(name, QTYPE_A).ips
 }
 
+#[cfg(windows)]
 struct WinHttpHandle(*mut c_void);
 
+#[cfg(windows)]
 impl Drop for WinHttpHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -799,10 +816,53 @@ impl Drop for WinHttpHandle {
     }
 }
 
+#[cfg(windows)]
 fn wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(unix)]
+fn doh_post(server_ip: &str, wire: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let url = if server_ip.contains(':') && !server_ip.starts_with('[') {
+        format!("https://[{server_ip}]/dns-query")
+    } else {
+        format!("https://{server_ip}/dns-query")
+    };
+    let mut child = Command::new("curl")
+        .args([
+            "--silent",
+            "--fail",
+            "--max-time",
+            "2",
+            "--connect-timeout",
+            "2",
+            "-H",
+            "Content-Type: application/dns-message",
+            "-H",
+            "Accept: application/dns-message",
+            "--data-binary",
+            "@-",
+            &url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(wire).ok()?;
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    Some(output.stdout)
+}
+
+#[cfg(windows)]
 fn doh_post(server_ip: &str, wire: &[u8]) -> Option<Vec<u8>> {
     let agent = wide_nul("Byproc/1.0");
     // SAFETY: agent is NUL-terminated; nulls select no explicit proxy.
@@ -917,6 +977,7 @@ fn doh_post(server_ip: &str, wire: &[u8]) -> Option<Vec<u8>> {
 /// exact DNS wire response (including `NOERROR NODATA` / `NXDOMAIN` so missing
 /// `AAAA` records never leak to a poisoned ISP resolver). Fail-open only when
 /// every `DoH` provider fails at the transport layer.
+#[cfg(windows)]
 #[expect(
     clippy::needless_pass_by_value,
     reason = "shared receiver, resolver, dll handle, stop flag and diag log are owned by the worker"

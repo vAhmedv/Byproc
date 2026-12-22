@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "byproc-core"
-version = "0.2.7"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -122,11 +122,12 @@ dependencies = [
 
 [[package]]
 name = "byproc-engine"
-version = "0.2.7"
+version = "0.3.0"
 dependencies = [
  "byproc-core",
  "clap",
  "ctrlc",
+ "libc",
  "serde",
  "toml 0.8.2",
  "tracing",
@@ -137,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "byproc-tray"
-version = "0.2.7"
+version = "0.3.0"
 dependencies = [
  "byproc-core",
  "tracing",

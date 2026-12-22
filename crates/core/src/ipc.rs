@@ -13,10 +13,13 @@ use crate::config::AppConfig;
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
 
-/// Named pipe endpoint of the privileged engine (`\\.\pipe\byproc-ipc`).
-/// The tray (unprivileged) connects here; the engine (service/admin)
-/// listens. Access is restricted by a strict SDDL on the server side.
+/// IPC endpoint of the privileged engine (`\\.\pipe\byproc-ipc` on Windows,
+/// `/run/byproc/byproc.sock` on Unix/Linux). The unprivileged UI/CLI connects
+/// here; the engine service listens with restricted ACL/permissions.
+#[cfg(windows)]
 pub const ENGINE_PIPE_NAME: &str = r"\\.\pipe\byproc-ipc";
+#[cfg(unix)]
+pub const ENGINE_PIPE_NAME: &str = "/run/byproc/byproc.sock";
 
 /// Protocol version. Bump when the wire format changes incompatibly.
 /// 1.2 (Phase 2): `Status` gains capture backend + passthrough counter;

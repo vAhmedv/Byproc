@@ -8,10 +8,17 @@
 //!   SCM prints a hint and exits).
 //! - `--install-service` / `--uninstall-service`: SCM registration.
 
+#[cfg(unix)]
+use byproc_engine::cli_unix::{self, CliAction};
+#[cfg(unix)]
+use byproc_engine::linux_service;
 use byproc_engine::runtime::{load_config_file, resolve_config_path};
+#[cfg(windows)]
 use byproc_engine::service_ctrl;
 use byproc_engine::{EngineOptions, ShutdownSignal};
 use clap::Parser;
+#[cfg(unix)]
+use clap::Subcommand;
 use std::error::Error;
 use std::path::PathBuf;
 use tracing::{info, warn};
@@ -77,6 +84,43 @@ struct Args {
     /// Optional path to the standalone `Byproc.exe` to copy into `%ProgramFiles%\Byproc`.
     #[arg(long)]
     ui_source: Option<PathBuf>,
+    /// Optional IPC socket override (Unix CLI commands).
+    #[cfg(unix)]
+    #[arg(long)]
+    socket: Option<String>,
+    /// Interactive control commands talking to the running engine over IPC (Unix).
+    #[cfg(unix)]
+    #[command(subcommand)]
+    cmd: Option<ControlCmd>,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand, Debug)]
+enum ControlCmd {
+    /// Show engine status, active profile, and DNS state.
+    Status,
+    /// Show per-rule live counters.
+    Metrics,
+    /// List configured rules.
+    Rules,
+    /// Add a new DPI-bypass rule for an executable name.
+    Add { exe: String },
+    /// Remove a rule by id or name.
+    Remove { target: String },
+    /// Enable or disable a rule by id or name.
+    Toggle { target: String },
+    /// Pause packet interception (zero footprint).
+    Pause,
+    /// Resume packet interception.
+    Resume,
+    /// Trigger an Auto-Tune scan.
+    Autotune,
+    /// Print recent diagnostic log lines.
+    Logs,
+    /// List active running applications.
+    Apps,
+    /// Gracefully shut down the running engine.
+    Shutdown,
 }
 
 fn init_tracing() {
@@ -108,58 +152,149 @@ fn log_config_summary(args: &Args) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn run(args: &Args) -> Result<(), Box<dyn Error>> {
+fn try_service_cmd(args: &Args) -> Option<Result<(), Box<dyn Error>>> {
+    let result = if args.install_service {
+        #[cfg(windows)]
+        {
+            service_ctrl::install_service()
+        }
+        #[cfg(unix)]
+        {
+            linux_service::install_service()
+        }
+    } else if args.uninstall_service {
+        #[cfg(windows)]
+        {
+            service_ctrl::uninstall_service()
+        }
+        #[cfg(unix)]
+        {
+            linux_service::uninstall_service()
+        }
+    } else if args.start_service {
+        #[cfg(windows)]
+        {
+            service_ctrl::start_service()
+        }
+        #[cfg(unix)]
+        {
+            linux_service::start_service()
+        }
+    } else if args.stop_service {
+        #[cfg(windows)]
+        {
+            service_ctrl::stop_service()
+        }
+        #[cfg(unix)]
+        {
+            linux_service::stop_service()
+        }
+    } else {
+        return None;
+    };
+    Some(match result {
+        Ok(message) => {
+            info!("{message}");
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    })
+}
+
+fn try_diag_cmd(args: &Args) -> Option<Result<(), Box<dyn Error>>> {
+    #[cfg(windows)]
     if let Some(seconds) = args.diag_sniff {
-        return byproc_engine::windivert::sniff_capture(args.windivert_dir.as_deref(), seconds)
-            .map_err(|e| -> Box<dyn Error> { e.into() });
+        return Some(
+            byproc_engine::windivert::sniff_capture(args.windivert_dir.as_deref(), seconds)
+                .map_err(|e| -> Box<dyn Error> { e.into() }),
+        );
     }
+    #[cfg(unix)]
+    if args.diag_sniff.is_some() {
+        return Some(Err("--diag-sniff is Windows/WinDivert only".into()));
+    }
+    #[cfg(windows)]
     if args.diag_capture {
         let (lines, ok) = byproc_engine::windivert::diagnose(args.windivert_dir.as_deref());
         for line in &lines {
             info!("{line}");
         }
-        return if ok {
+        return Some(if ok {
             Ok(())
         } else {
             Err("diag-capture: at least one layer failed to open".into())
-        };
+        });
     }
+    #[cfg(unix)]
+    if args.diag_capture {
+        return Some(Err("--diag-capture is Windows/WinDivert only".into()));
+    }
+    None
+}
+
+fn run(args: &Args) -> Result<(), Box<dyn Error>> {
+    #[cfg(unix)]
+    if let Some(cmd) = &args.cmd {
+        let action = match cmd {
+            ControlCmd::Status => CliAction::Status,
+            ControlCmd::Metrics => CliAction::Metrics,
+            ControlCmd::Rules => CliAction::Rules,
+            ControlCmd::Add { exe } => CliAction::AddRule(exe.clone()),
+            ControlCmd::Remove { target } => CliAction::RemoveRule(target.clone()),
+            ControlCmd::Toggle { target } => CliAction::ToggleRule(target.clone()),
+            ControlCmd::Pause => CliAction::Pause,
+            ControlCmd::Resume => CliAction::Resume,
+            ControlCmd::Autotune => CliAction::AutoTune,
+            ControlCmd::Logs => CliAction::Logs,
+            ControlCmd::Apps => CliAction::Apps,
+            ControlCmd::Shutdown => CliAction::Shutdown,
+        };
+        let sock = args.socket.as_deref().unwrap_or(cli_unix::default_socket());
+        return cli_unix::run_cli_action(sock, action).map_err(|e| -> Box<dyn Error> { e.into() });
+    }
+    if let Some(res) = try_diag_cmd(args) {
+        return res;
+    }
+    #[cfg(windows)]
     if args.install_bundle {
         let message = service_ctrl::install_bundle_to_program_files(args.ui_source.as_deref())
             .map_err(|e| -> Box<dyn Error> { e.into() })?;
         info!("{message}");
         return Ok(());
     }
-    if args.install_service {
-        let message =
-            service_ctrl::install_service().map_err(|e| -> Box<dyn Error> { e.into() })?;
-        info!("{message}");
-        return Ok(());
+    #[cfg(unix)]
+    if args.install_bundle {
+        return Err("--install-bundle is Windows only; use --install-service on Linux".into());
     }
-    if args.uninstall_service {
-        let message =
-            service_ctrl::uninstall_service().map_err(|e| -> Box<dyn Error> { e.into() })?;
-        info!("{message}");
-        return Ok(());
+    if let Some(res) = try_service_cmd(args) {
+        return res;
     }
-    if args.start_service {
-        let message = service_ctrl::start_service().map_err(|e| -> Box<dyn Error> { e.into() })?;
-        info!("{message}");
-        return Ok(());
-    }
-    if args.stop_service {
-        let message = service_ctrl::stop_service().map_err(|e| -> Box<dyn Error> { e.into() })?;
-        info!("{message}");
-        return Ok(());
-    }
+    #[cfg(windows)]
     if args.clean_driver_conflict {
         let message =
             service_ctrl::clean_driver_conflict().map_err(|e| -> Box<dyn Error> { e.into() })?;
         info!("{message}");
         return Ok(());
     }
+    #[cfg(unix)]
+    if args.clean_driver_conflict {
+        return Err("--clean-driver-conflict is Windows/WinDivert only".into());
+    }
     if args.service {
+        #[cfg(windows)]
         return service_ctrl::run_as_service();
+        #[cfg(unix)]
+        {
+            let (signal, tx) = ShutdownSignal::channel();
+            let opts = EngineOptions {
+                config: args.config.clone(),
+                pipe_name: byproc_core::ENGINE_PIPE_NAME.to_string(),
+                dry_run: false,
+                install_ctrlc: true,
+                windivert_dir: None,
+            };
+            return byproc_engine::run_engine(opts, signal, tx);
+        }
     }
     if args.console {
         let (signal, tx) = ShutdownSignal::channel();
@@ -180,8 +315,8 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         );
         return Ok(());
     }
-    // Bare invocation: when launched by the SCM this enters the dispatcher;
-    // from an interactive shell it fails fast with a helpful hint.
+    // Bare invocation: Windows enters SCM dispatcher; Unix hints --console / systemd.
+    #[cfg(windows)]
     match service_ctrl::run_as_service() {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -192,6 +327,11 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
             );
             Ok(())
         }
+    }
+    #[cfg(unix)]
+    {
+        warn!("use --console to run interactively or --install-service to register systemd unit");
+        Ok(())
     }
 }
 
@@ -229,6 +369,10 @@ mod tests {
             clean_driver_conflict: false,
             install_bundle: false,
             ui_source: None,
+            #[cfg(unix)]
+            socket: None,
+            #[cfg(unix)]
+            cmd: None,
         }
     }
 

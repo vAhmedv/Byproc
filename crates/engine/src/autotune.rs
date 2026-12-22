@@ -6,7 +6,7 @@
 //! `__probe__` rule id. Games and every other application observe zero
 //! change; the probe entry is removed when the probe ends.
 
-use crate::windivert::FlowTable;
+use crate::flow::FlowTable;
 use byproc_core::dpi::{build_client_hello_payload, server_distance, FlowKey};
 use byproc_core::{DpiProfile, FakeMode, QuicPolicy, SplitMode};
 use serde::{Deserialize, Serialize};
@@ -14,12 +14,19 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+#[cfg(windows)]
 use std::sync::mpsc::{channel, Sender};
+#[cfg(windows)]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use tracing::{debug, info};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::HANDLE;
+#[cfg(windows)]
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CancelMibChangeNotify2, GetIpForwardTable, NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW,
     MIB_NOTIFICATION_TYPE,
@@ -45,6 +52,7 @@ pub struct ProbeTarget {
 }
 
 /// `MIB_IPFORWARDROW` is 10 u32 fields (40 bytes) on all supported targets.
+#[cfg(windows)]
 const MIB_FORWARD_ROW_LEN: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -624,6 +632,7 @@ pub fn network_fingerprint() -> String {
     }
 }
 
+#[cfg(windows)]
 fn default_gateway() -> Option<(IpAddr, u32)> {
     let mut size: u32 = 0;
     // SAFETY: sizing call with null table and size pointer (documented).
@@ -661,6 +670,23 @@ fn default_gateway() -> Option<(IpAddr, u32)> {
             let if_index = u32::from_le_bytes([row[16], row[17], row[18], row[19]]);
             return Some((gateway, if_index));
         }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn default_gateway() -> Option<(IpAddr, u32)> {
+    let text = std::fs::read_to_string("/proc/net/route").ok()?;
+    for (idx, line) in text.lines().skip(1).enumerate() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.get(1) != Some(&"00000000") {
+            continue;
+        }
+        let gw_hex = cols.get(2)?;
+        let gw_val = u32::from_str_radix(gw_hex, 16).ok()?;
+        let gateway = IpAddr::V4(std::net::Ipv4Addr::from(gw_val.to_be()));
+        let if_idx = u32::try_from(idx + 1).unwrap_or(1);
+        return Some((gateway, if_idx));
     }
     None
 }
@@ -735,6 +761,7 @@ impl ProfileCache {
 // Network-change watcher (NotifyIpInterfaceChange, zero polling)
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 unsafe extern "system" fn notify_callback(
     ctx: *const std::ffi::c_void,
     _row: *const MIB_IPINTERFACE_ROW,
@@ -748,6 +775,7 @@ unsafe extern "system" fn notify_callback(
     }
 }
 
+#[cfg(windows)]
 #[derive(Debug)]
 pub struct NetworkWatcher {
     thread: Option<std::thread::JoinHandle<()>>,
@@ -756,6 +784,7 @@ pub struct NetworkWatcher {
     running: Arc<AtomicBool>,
 }
 
+#[cfg(windows)]
 impl NetworkWatcher {
     /// Register for interface-change notifications and spawn the watcher
     /// thread. `on_change` runs (debounced) only when the fingerprint
@@ -823,6 +852,7 @@ impl NetworkWatcher {
     }
 }
 
+#[cfg(windows)]
 impl Drop for NetworkWatcher {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
@@ -835,6 +865,114 @@ impl Drop for NetworkWatcher {
             }
         }
         let _ = self.wake_tx.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct NetworkWatcher {
+    thread: Option<std::thread::JoinHandle<()>>,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(unix)]
+impl NetworkWatcher {
+    /// Watch `NETLINK_ROUTE` link, address, and route events with zero busy polling.
+    /// `on_change` runs (debounced 700 ms) only when the default-route fingerprint changes.
+    pub fn start<F>(mut on_change: F) -> Option<Self>
+    where
+        F: FnMut() + Send + 'static,
+    {
+        const RTMGRP_LINK: u32 = 1;
+        const RTMGRP_IPV4_IFADDR: u32 = 0x10;
+        const RTMGRP_IPV4_ROUTE: u32 = 0x40;
+
+        // SAFETY: standard AF_NETLINK NETLINK_ROUTE datagram socket.
+        let raw_fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE) };
+        if raw_fd < 0 {
+            return None;
+        }
+        let tv = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 250_000,
+        };
+        // SAFETY: raw_fd is live; short recv timeout lets Drop join promptly.
+        unsafe {
+            libc::setsockopt(
+                raw_fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&raw const tv).cast(),
+                u32::try_from(std::mem::size_of::<libc::timeval>()).unwrap_or(16),
+            );
+        }
+        // SAFETY: sockaddr_nl is POD; zeroed is valid before setting fields.
+        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        addr.nl_family = u16::try_from(libc::AF_NETLINK).unwrap_or(16);
+        addr.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE;
+        // SAFETY: addr is initialized and live for bind().
+        let bound = unsafe {
+            libc::bind(
+                raw_fd,
+                (&raw const addr).cast(),
+                u32::try_from(std::mem::size_of::<libc::sockaddr_nl>()).unwrap_or(12),
+            )
+        };
+        if bound < 0 {
+            // SAFETY: raw_fd opened above; close on bind failure.
+            unsafe {
+                libc::close(raw_fd);
+            }
+            return None;
+        }
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let thread_running = std::sync::Arc::clone(&running);
+        let thread = std::thread::Builder::new()
+            .name("byproc-netlink-watch".to_string())
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut last = network_fingerprint();
+                while thread_running.load(Ordering::Relaxed) {
+                    // SAFETY: raw_fd is owned by this thread until exit.
+                    let n = unsafe { libc::recv(raw_fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+                    if n <= 0 {
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(700));
+                    if !thread_running.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let current = network_fingerprint();
+                    if current != last && !current.is_empty() {
+                        tracing::info!(old = %last, new = %current, "network fingerprint changed");
+                        last = current;
+                        on_change();
+                    }
+                }
+                // SAFETY: raw_fd owned exclusively by this watcher thread.
+                unsafe {
+                    libc::close(raw_fd);
+                }
+            })
+            .ok();
+        if thread.is_none() {
+            // SAFETY: thread failed to spawn; release raw_fd immediately.
+            unsafe {
+                libc::close(raw_fd);
+            }
+            return None;
+        }
+        Some(Self { thread, running })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NetworkWatcher {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

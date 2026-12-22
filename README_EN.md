@@ -8,12 +8,14 @@
 
 # Byproc
 
-**A zero-bloat, per-process split-tunnel and DPI-bypass utility for Windows 10/11 (x64), written in pure Rust.**
+**A zero-bloat, per-process split-tunnel and DPI-bypass utility for Windows 10/11 (x64) and Linux (x86_64), written in pure Rust.**
 
 <p>
-  <a href="https://github.com/vAhmedv/Byproc/releases/latest"><strong>Download (Byproc.exe) »</strong></a>
+  <a href="https://github.com/vAhmedv/Byproc/releases/latest"><strong>Download (Windows &amp; Linux) »</strong></a>
   &nbsp;·&nbsp;
-  <a href="#quick-start">Quick Start</a>
+  <a href="#quick-start-windows">Windows Quick Start</a>
+  &nbsp;·&nbsp;
+  <a href="#linux-one-line-install">Linux Install</a>
   &nbsp;·&nbsp;
   <a href="#tech-stack">Tech Stack</a>
   &nbsp;·&nbsp;
@@ -24,15 +26,16 @@
 
 <p>
   <a href="https://github.com/vAhmedv/Byproc/releases/latest"><img src="https://img.shields.io/github/v/release/vAhmedv/Byproc?style=flat-square&label=release&color=2563EB" alt="Release"></a>
-  <a href="#tech-stack"><img src="https://img.shields.io/badge/Rust-pure%20std%20%2B%20Win32-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Written in Rust"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64"></a>
-  <a href="https://github.com/vAhmedv/Byproc/releases/latest"><img src="https://img.shields.io/badge/size-3.63%20MiB%20single%20file-059669?style=flat-square" alt="Binary size"></a>
+  <a href="#tech-stack"><img src="https://img.shields.io/badge/Rust-pure%20std%20%2B%20native-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Written in Rust"></a>
+  <a href="#quick-start-windows"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64"></a>
+  <a href="#linux-one-line-install"><img src="https://img.shields.io/badge/Linux-x86__64%20(static%20musl)-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux x86_64"></a>
+  <a href="https://github.com/vAhmedv/Byproc/releases/latest"><img src="https://img.shields.io/badge/size-3.6%20MiB%20Win%20%7C%202.3%20MiB%20Linux-059669?style=flat-square" alt="Binary size"></a>
   <a href="#build-from-source"><img src="https://img.shields.io/badge/tests-126%2F126%20passing-16A34A?style=flat-square" alt="Tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License"></a>
 </p>
 
-<img src="docs/assets/byproc-ui.png" alt="Byproc v0.2.7 Management UI" width="720">
-<p><em>Byproc v0.2.7 — pure Rust + native Win32 UI, no Electron or WebView2.</em></p>
+<img src="docs/assets/byproc-ui.png" alt="Byproc Management UI" width="720">
+<p><em>Byproc — pure Rust + native Win32 UI (Windows) and static 2.28 MiB nftables/NFQUEUE engine (Linux). No Electron or WebView2.</em></p>
 
 </div>
 
@@ -46,16 +49,16 @@
 | Metric | Value |
 |---|---|
 | **Language & Runtime** | **100% Pure Rust** (`std::thread` + minimal `windows-sys`) |
-| **Package Size** | **`3.63 MiB`** single-file portable `Byproc.exe` |
-| **Idle Footprint** | **0% CPU** (`GetMessageW` blocking loop, tray icon off by default) |
+| **Package Size** | **Windows:** `3.62 MiB` (`Byproc.exe`) · **Linux:** `2.28 MiB` (static `musl` ELF, ~2.4 MB RAM) |
+| **Idle Footprint** | **0% CPU** (Windows `GetMessageW` blocking loop, Linux `systemd` + `ct original packets 1-6`) |
 | **Games / Unlisted Apps** | **Zero touch** (kernel fast-path, never diverted to userspace) |
-| **Driver Footprint When Stopped** | **`sc.exe query WinDivert == 1060`** (anti-cheat friendly) |
+| **Footprint When Stopped** | **Windows:** `sc.exe query WinDivert == 1060` · **Linux:** `table inet byproc` deleted atomically |
 | **Auto-Tune Ladder** | **20 candidates** + **Smart TTL** calibration + multi-target confirmation |
 | **Test Suite** | **`126 / 126`** unit & integration tests, **0 clippy warnings** |
 
 ---
 
-## Quick Start
+## Quick Start (Windows)
 
 No batch files, no PowerShell scripts, and no manual DNS changes required:
 
@@ -69,18 +72,46 @@ No batch files, no PowerShell scripts, and no manual DNS changes required:
 
 ---
 
+## Linux One-Line Install
+
+Runs on `x86_64` as a **2.28 MiB** static `musl` ELF with **no external `.so` or `libnetfilter_queue` dependencies**, using kernel-native **`nftables` + `NFQUEUE` + `SO_MARK` raw sockets** and **`systemd`** (`CAP_NET_ADMIN` + `CAP_NET_RAW`). Never modifies `/etc/resolv.conf` or system routes.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vAhmedv/Byproc/main/scripts/install-linux.sh | sudo bash
+```
+
+Downloads the latest release, verifies **SHA-256**, installs atomically to `/usr/local/bin/byproc-engine` (+ `/usr/local/bin/byproc` symlink), and starts `byproc.service`. Works across Debian, Ubuntu, Mint, Pop!_OS, Fedora, Arch, Manjaro, CachyOS, EndeavourOS, and openSUSE (`x86_64`).
+
+```bash
+sudo byproc status          # engine status, active profile, DNS state
+sudo byproc metrics         # per-rule counters
+sudo byproc autotune        # re-run ISP auto-tuning
+sudo byproc add firefox     # add a rule (inherits active profile)
+sudo byproc toggle firefox  # enable / disable a rule
+sudo byproc remove firefox  # delete a rule
+sudo byproc pause           # pause (removes nftables table immediately)
+sudo byproc resume          # resume
+sudo byproc logs            # view live diagnostic logs
+sudo byproc apps            # list running applications
+
+# Uninstall cleanly:
+sudo /usr/local/bin/byproc-engine --uninstall-service && sudo rm -f /usr/local/bin/byproc /usr/local/bin/byproc-engine
+```
+
+---
+
 ## Tech Stack
 
 Byproc is built end-to-end in **Rust** for safety, tiny binary size, and zero runtime bloat — intentionally avoiding `Electron`, `WebView2`, full `tokio`, `reqwest`, `openssl`, and `rustls`.
 
 | Layer | Technology | Role |
 |---|---|---|
-| **Language** | **Rust** (Edition 2021, MSVC) | Memory safety, zero GC pauses, stripped LTO release binary (`3.56 MiB`) |
+| **Language** | **Rust** (Edition 2021, MSVC / `musl`) | Memory safety, zero GC pauses, stripped LTO release binaries (`3.62 MiB` Win / `2.28 MiB` Linux) |
 | **Core (`byproc-core`)** | Pure Rust (`serde`, `toml`, `serde_json`) | Zero OS/async deps; `RuleMatcher`, IPC v1.4, DPI transforms, DNS wire format |
-| **Engine (`byproc-engine`)** | `std::thread` + `windows-sys` + `windows-service` | Silent Windows Service, fast PID/process tracker, dynamic **WinDivert 2.2.2-A**, WinHTTP DoH |
-| **UI (`Byproc.exe`)** | Native **Win32 GDI** + `tray-icon` | Per-Monitor V2 DPI-aware, double-buffered, owner-drawn window + optional tray icon |
-| **IPC** | SDDL-protected **Named Pipe** | JSON-lines protocol (`v1.4`) over `\\.\pipe\byproc-ipc` |
-| **Packet Filter** | **WinDivert 2.2.2-A** (SHA256-pinned) | Selective flow diversion; fetched via `scripts/fetch-windivert.ps1` |
+| **Engine (`byproc-engine`)** | `std::thread` + `windows-sys` / `libc` | Windows: `ByprocService` + **WinDivert 2.2.2-A** + WinHTTP DoH · Linux: `systemd` + **`nftables`/`NFQUEUE`** + `/proc` + `curl` DoH |
+| **UI (`Byproc.exe` / CLI)** | Native **Win32 GDI** + Unix CLI | Windows: Per-Monitor V2 DPI-aware window + optional tray · Linux: single-binary `byproc` CLI |
+| **IPC** | Named Pipe / Unix Domain Socket | Windows: `\\.\pipe\byproc-ipc` (SDDL) · Linux: `/run/byproc/byproc.sock` (`0660`) — JSON-lines `v1.4` |
+| **Packet Filter** | **WinDivert 2.2.2-A** / **`nftables` + `NFQUEUE`** | Selective flow diversion (`ct original packets 1-6` on Linux) |
 
 ---
 
@@ -93,7 +124,7 @@ Byproc is built end-to-end in **Rust** for safety, tiny binary size, and zero ru
 | **Edits Windows DNS / Registry / `hosts`** | ✅ **Never** | ❌ Changes routes/DNS | ❌ Often changes system DNS |
 | **Automatic ISP profiling (Auto-Tune)** | ✅ **20 candidates + Smart TTL** | — | ❌ Manual `.bat` trial-and-error |
 | **Mid-session Auto-Heal** | ✅ **Yes** | — | ❌ No |
-| **Package size** | 🚀 **`3.63 MiB` (Rust)** | 📦 50–150+ MB | 📦 Multiple files + `.bat` |
+| **Package size** | 🚀 **`3.62 MiB` (Rust)** | 📦 50–150+ MB | 📦 Multiple files + `.bat` |
 
 ---
 
@@ -174,6 +205,7 @@ cargo test --workspace
 ## Roadmap
 
 - [x] **v0.1.0 – v0.2.7:** Per-process DPI-bypass engine, silent service, single-file pure-Rust native Win32 UI with embedded broken-chain icon, 20-candidate Auto-Tune + Smart TTL, `AutoDoh`, `udp_fake`, Auto-Heal, conflict cleanup, and in-app updates.
+- [x] **v0.3.0 (current):** **Linux (`x86_64`) support** — 2.28 MiB static `musl` binary, `nftables` + `NFQUEUE` + `SO_MARK` raw sockets, `/proc` tracker with inode cache, Unix Domain Socket IPC, transparent `DoH` (`dns_nat`), `NETLINK_ROUTE` watcher, `systemd` unit, built-in `byproc` CLI, and one-line `install-linux.sh`.
 - [ ] **Phase 4:** Per-app `SOCKS5` / `HTTP Proxy` / `WireGuard` tunneling (for TCP/IP-level blocks).
 
 ---

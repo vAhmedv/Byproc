@@ -10,10 +10,17 @@ use crate::autotune::{AutoHealState, AutoTuneEvent, NetworkWatcher, ProfileCache
 use crate::capture::{CaptureLayer, MockPacketCapture, PacketCapture};
 use crate::diag::DiagLog;
 use crate::dns::{self, DnsResolver, DnsStatus};
+use crate::flow::{CaptureOpenOpts, FlowTable};
+#[cfg(unix)]
+use crate::ipc_unix::PipeServer;
+#[cfg(unix)]
+use crate::linux_net::NfqueueCapture;
+#[cfg(windows)]
 use crate::pipe_server::PipeServer;
 use crate::shutdown::{install_ctrlc_handler, ShutdownSignal};
 use crate::tracker::ProcessTracker;
-use crate::windivert::{CaptureOpenOpts, FlowTable, WindivertCapture};
+#[cfg(windows)]
+use crate::windivert::WindivertCapture;
 use byproc_core::{
     AppConfig, DpiProfile, Request, Response, RouteMode, RuleMatcher, ENGINE_PIPE_NAME,
     PROTOCOL_VERSION,
@@ -56,14 +63,21 @@ impl Default for EngineOptions {
 }
 
 /// Which capture implementation backs the engine. `--dry-run` selects the
-/// mock; live mode selects `WinDivert` (opened lazily by `acquire` so a
-/// missing DLL/admin rights never prevent the engine from starting).
+/// mock; live mode selects `WinDivert` on Windows or `nftables`+`NFQUEUE` on Linux
+/// (opened lazily by `acquire` so missing privileges never prevent startup).
 pub enum CaptureBackend {
     Mock(Arc<Mutex<MockPacketCapture>>),
+    #[cfg(windows)]
     WinDivert {
         dll_dir: Option<PathBuf>,
         tracker: Arc<dyn ProcessTracker>,
         capture: Option<WindivertCapture>,
+        filter_applied: Option<(bool, bool)>,
+    },
+    #[cfg(unix)]
+    Nfqueue {
+        tracker: Arc<dyn ProcessTracker>,
+        capture: Option<NfqueueCapture>,
         filter_applied: Option<(bool, bool)>,
     },
 }
@@ -72,8 +86,13 @@ impl std::fmt::Debug for CaptureBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Mock(_) => write!(f, "CaptureBackend::Mock"),
+            #[cfg(windows)]
             Self::WinDivert { capture, .. } => {
                 write!(f, "CaptureBackend::WinDivert(active={})", capture.is_some())
+            }
+            #[cfg(unix)]
+            Self::Nfqueue { capture, .. } => {
+                write!(f, "CaptureBackend::Nfqueue(active={})", capture.is_some())
             }
         }
     }
@@ -84,6 +103,7 @@ impl CaptureBackend {
         Self::Mock(capture)
     }
 
+    #[cfg(windows)]
     pub fn windivert(dll_dir: Option<PathBuf>, tracker: Arc<dyn ProcessTracker>) -> Self {
         Self::WinDivert {
             dll_dir,
@@ -93,10 +113,22 @@ impl CaptureBackend {
         }
     }
 
+    #[cfg(unix)]
+    pub fn nfqueue(tracker: Arc<dyn ProcessTracker>) -> Self {
+        Self::Nfqueue {
+            tracker,
+            capture: None,
+            filter_applied: None,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Self::Mock(_) => "mock",
+            #[cfg(windows)]
             Self::WinDivert { .. } => "windivert",
+            #[cfg(unix)]
+            Self::Nfqueue { .. } => "nfqueue",
         }
     }
 
@@ -110,6 +142,7 @@ impl CaptureBackend {
                 }
                 Ok(())
             }
+            #[cfg(windows)]
             Self::WinDivert {
                 dll_dir,
                 tracker,
@@ -125,11 +158,25 @@ impl CaptureBackend {
                 }
                 Ok(())
             }
+            #[cfg(unix)]
+            Self::Nfqueue {
+                tracker,
+                capture,
+                filter_applied,
+            } => {
+                if capture.is_none() {
+                    let flags = (opts.udp_fake_active, opts.dns_active);
+                    let opened = NfqueueCapture::open(Arc::clone(tracker), &opts)?;
+                    *capture = Some(opened);
+                    *filter_applied = Some(flags);
+                }
+                Ok(())
+            }
         }
     }
 
-    /// True when a live `WinDivert` capture was opened with a different
-    /// filter shape than (`udp_fake_active`, `dns_active`) and must reopen.
+    /// True when a live capture was opened with a different filter shape
+    /// than (`udp_fake_active`, `dns_active`) and must reopen.
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "mirrors the two dynamic NETWORK filter branches"
@@ -137,7 +184,14 @@ impl CaptureBackend {
     pub fn needs_reopen(&self, udp_fake_active: bool, dns_active: bool) -> bool {
         match self {
             Self::Mock(_) => false,
+            #[cfg(windows)]
             Self::WinDivert {
+                capture,
+                filter_applied,
+                ..
+            } => capture.is_some() && *filter_applied != Some((udp_fake_active, dns_active)),
+            #[cfg(unix)]
+            Self::Nfqueue {
                 capture,
                 filter_applied,
                 ..
@@ -146,13 +200,23 @@ impl CaptureBackend {
     }
 
     pub fn is_windivert(&self) -> bool {
-        matches!(self, Self::WinDivert { .. })
+        #[cfg(windows)]
+        {
+            matches!(self, Self::WinDivert { .. })
+        }
+        #[cfg(unix)]
+        {
+            matches!(self, Self::Nfqueue { .. })
+        }
     }
 
     pub fn flow_table(&self) -> Option<Arc<FlowTable>> {
         match self {
             Self::Mock(_) => None,
+            #[cfg(windows)]
             Self::WinDivert { capture, .. } => capture.as_ref().map(WindivertCapture::flow_table),
+            #[cfg(unix)]
+            Self::Nfqueue { capture, .. } => capture.as_ref().map(NfqueueCapture::flow_table),
         }
     }
 
@@ -161,9 +225,15 @@ impl CaptureBackend {
             Self::Mock(capture) => {
                 lock_mock(capture).stop();
             }
+            #[cfg(windows)]
             Self::WinDivert { capture, .. } => {
                 // Dropping the capture runs the ordered teardown:
                 // shutdown -> join -> close -> idle-driver stop attempt.
+                drop(capture.take());
+            }
+            #[cfg(unix)]
+            Self::Nfqueue { capture, .. } => {
+                // Dropping NfqueueCapture joins the worker and deletes `table inet byproc`.
                 drop(capture.take());
             }
         }
@@ -172,25 +242,38 @@ impl CaptureBackend {
     pub fn is_active(&self) -> bool {
         match self {
             Self::Mock(capture) => lock_mock(capture).is_active(),
+            #[cfg(windows)]
             Self::WinDivert { capture, .. } => capture.is_some(),
+            #[cfg(unix)]
+            Self::Nfqueue { capture, .. } => capture.is_some(),
         }
     }
 
     pub fn unmatched_passthrough(&self) -> u64 {
         match self {
             Self::Mock(_) => 0,
+            #[cfg(windows)]
             Self::WinDivert { capture, .. } => capture
                 .as_ref()
                 .map_or(0, WindivertCapture::unmatched_passthrough),
+            #[cfg(unix)]
+            Self::Nfqueue { capture, .. } => capture
+                .as_ref()
+                .map_or(0, NfqueueCapture::unmatched_passthrough),
         }
     }
 
     pub fn flow_counts(&self) -> HashMap<String, usize> {
         match self {
             Self::Mock(_) => HashMap::new(),
+            #[cfg(windows)]
             Self::WinDivert { capture, .. } => capture
                 .as_ref()
                 .map_or_else(HashMap::new, WindivertCapture::active_flows_by_rule),
+            #[cfg(unix)]
+            Self::Nfqueue { capture, .. } => capture
+                .as_ref()
+                .map_or_else(HashMap::new, NfqueueCapture::active_flows_by_rule),
         }
     }
 
@@ -198,9 +281,14 @@ impl CaptureBackend {
     pub fn rule_counters(&self) -> HashMap<String, (u64, u64, u64, u64)> {
         match self {
             Self::Mock(_) => HashMap::new(),
+            #[cfg(windows)]
             Self::WinDivert { capture, .. } => capture
                 .as_ref()
                 .map_or_else(HashMap::new, WindivertCapture::rule_counters),
+            #[cfg(unix)]
+            Self::Nfqueue { capture, .. } => capture
+                .as_ref()
+                .map_or_else(HashMap::new, NfqueueCapture::rule_counters),
         }
     }
 }
@@ -228,13 +316,28 @@ pub fn resolve_config_path(arg: Option<&Path>) -> PathBuf {
     if let Some(p) = arg {
         return p.to_path_buf();
     }
-    let app_path = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .map(|d| d.join("Byproc").join("config.toml"));
-    let pd_path = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .map(|d| d.join("Byproc").join("config.toml"));
-    match (&app_path, &pd_path) {
+    #[cfg(windows)]
+    let (primary, fallback) = (
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|d| d.join("Byproc").join("config.toml")),
+        std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .map(|d| d.join("Byproc").join("config.toml")),
+    );
+    #[cfg(unix)]
+    let (primary, fallback) = (
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|h| h.join(".config"))
+            })
+            .map(|d| d.join("byproc").join("config.toml")),
+        Some(crate::linux_service::etc_config_path()),
+    );
+    match (&primary, &fallback) {
         (Some(a), _) if a.exists() => a.clone(),
         (_, Some(p)) if p.exists() => p.clone(),
         (Some(a), _) => a.clone(),
@@ -453,6 +556,7 @@ impl EngineState {
         reason = "mirrors the two dynamic NETWORK filter branches"
     )]
     fn make_open_opts(&self, udp_fake_active: bool, dns_active: bool) -> CaptureOpenOpts {
+        #[cfg(windows)]
         let (dns_tx, dns_rx) = if dns_active {
             let (tx, rx) = std::sync::mpsc::sync_channel(256);
             (Some(tx), Some(rx))
@@ -462,7 +566,9 @@ impl EngineState {
         CaptureOpenOpts {
             udp_fake_active,
             dns_active,
+            #[cfg(windows)]
             dns_tx,
+            #[cfg(windows)]
             dns_rx,
             dns_resolver: if dns_active {
                 Some(Arc::clone(&self.dns_resolver))
@@ -1266,6 +1372,35 @@ fn preload_cached_profile(config_path: &Path, config: &mut AppConfig) -> (String
 
 /// Run the engine until a shutdown signal arrives (Ctrl+C, SCM stop, or an
 /// IPC `Shutdown` request — all funnel into the same channel).
+fn build_tracker_and_backend(
+    opts: &EngineOptions,
+    config: &AppConfig,
+) -> (Arc<dyn ProcessTracker>, CaptureBackend) {
+    #[cfg(windows)]
+    let tracker: Arc<dyn ProcessTracker> = Arc::new(crate::tracker::WindowsProcessTracker::new(
+        config.rules.clone(),
+    ));
+    #[cfg(unix)]
+    let tracker: Arc<dyn ProcessTracker> = Arc::new(crate::proc_tracker::LinuxProcessTracker::new(
+        config.rules.clone(),
+    ));
+    // --dry-run: mock capture. Live mode: WinDivert on Windows,
+    // nftables+NFQUEUE on Linux (opened lazily by reconcile_capture).
+    let backend = if opts.dry_run {
+        CaptureBackend::mock(Arc::new(Mutex::new(MockPacketCapture::default())))
+    } else {
+        #[cfg(windows)]
+        {
+            CaptureBackend::windivert(opts.windivert_dir.clone(), Arc::clone(&tracker))
+        }
+        #[cfg(unix)]
+        {
+            CaptureBackend::nfqueue(Arc::clone(&tracker))
+        }
+    };
+    (tracker, backend)
+}
+
 #[expect(
     clippy::needless_pass_by_value,
     reason = "options and the shutdown signal are consumed by the engine lifecycle"
@@ -1313,17 +1448,7 @@ pub fn run_engine(
         install_ctrlc_handler(shutdown_tx.clone())?;
     }
 
-    let tracker: Arc<dyn ProcessTracker> = Arc::new(crate::tracker::WindowsProcessTracker::new(
-        config.rules.clone(),
-    ));
-    // --dry-run: mock capture. Live mode: WinDivert opened lazily by
-    // reconcile_capture (missing DLL / no admin rights degrade loudly
-    // instead of preventing startup).
-    let backend = if opts.dry_run {
-        CaptureBackend::mock(Arc::new(Mutex::new(MockPacketCapture::default())))
-    } else {
-        CaptureBackend::windivert(opts.windivert_dir.clone(), Arc::clone(&tracker))
-    };
+    let (tracker, backend) = build_tracker_and_backend(&opts, &config);
     let state = Arc::new(EngineState::new(
         config_path,
         config,

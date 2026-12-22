@@ -16,19 +16,19 @@
 //! recv threads, threads are joined, handles are closed, and an idle
 //! `WinDivert` driver service is asked to stop (zero footprint).
 
-use crate::diag::DiagLog;
-use crate::dns::{DnsJob, DnsResolver};
+use crate::dns::DnsJob;
+pub use crate::flow::{CaptureOpenOpts, FlowEntry, FlowTable};
 use crate::tracker::ProcessTracker;
 use byproc_core::dpi::{
-    build_udp_fake_packet, extract_flow_key, process_packet_with_distance, server_distance,
-    tcp_syn_ack_ttl, udp_fake_ttl, udp_payload, FlowKey, PacketAction,
+    build_udp_fake_packet, extract_flow_key, process_packet_with_distance, tcp_syn_ack_ttl,
+    udp_fake_ttl, udp_payload, FlowKey, PacketAction,
 };
-use byproc_core::{DpiProfile, RouteMode};
+use byproc_core::RouteMode;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use windows_sys::Win32::Foundation::{
@@ -54,8 +54,6 @@ const FLAG_RECV_ONLY: u64 = 0x0004;
 const EVENT_FLOW_ESTABLISHED: u32 = 1;
 const EVENT_FLOW_DELETED: u32 = 2;
 const SHUTDOWN_BOTH: i32 = 0x3;
-
-const FLOW_STALE_AFTER: Duration = Duration::from_secs(120);
 
 /// `FLOW` layer filter: observe outbound TCP/UDP flow events only.
 pub const FLOW_FILTER: &str = "outbound and (tcp or udp)";
@@ -208,110 +206,6 @@ impl WindivertAddress {
             remote_ip: self.data_ip(36),
             remote_port: self.data_u16(54),
         }
-    }
-}
-
-/// One registered flow: governing rule + profile snapshot at insert time.
-#[derive(Debug, Clone)]
-pub struct FlowEntry {
-    pub rule_id: String,
-    pub profile: DpiProfile,
-    inserted_at: Instant,
-    /// Observed server IP TTL from inbound SYN-ACK (0 = not yet observed).
-    pub server_ttl: Arc<AtomicU32>,
-    /// Outbound UDP packets seen for this flow (voice fake first-N gate).
-    pub udp_seen: Arc<AtomicU32>,
-}
-
-impl FlowEntry {
-    pub fn new(rule_id: String, profile: DpiProfile) -> Self {
-        Self {
-            rule_id,
-            profile,
-            inserted_at: Instant::now(),
-            server_ttl: Arc::new(AtomicU32::new(0)),
-            udp_seen: Arc::new(AtomicU32::new(0)),
-        }
-    }
-
-    /// Observed server distance in hops, if a SYN-ACK was seen.
-    pub fn observed_distance(&self) -> Option<u8> {
-        let ttl = self.server_ttl.load(Ordering::Relaxed);
-        u8::try_from(ttl)
-            .ok()
-            .filter(|&t| t > 0)
-            .map(server_distance)
-    }
-}
-
-/// Fast shared flow table populated by the `FLOW` thread, read by the
-/// `NETWORK` thread. Misses are the normal case (unlisted traffic).
-#[derive(Debug, Default)]
-pub struct FlowTable {
-    map: RwLock<HashMap<FlowKey, FlowEntry>>,
-}
-
-impl FlowTable {
-    pub fn insert(&self, key: FlowKey, rule_id: String, profile: DpiProfile) {
-        let mut map = match self.map.write() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        map.insert(key, FlowEntry::new(rule_id, profile));
-    }
-
-    /// Record the server TTL observed on an inbound SYN-ACK for `key`.
-    pub fn record_server_ttl(&self, key: &FlowKey, ttl: u8) {
-        if let Some(entry) = self.get(key) {
-            entry.server_ttl.store(u32::from(ttl), Ordering::Relaxed);
-        }
-    }
-
-    pub fn get(&self, key: &FlowKey) -> Option<FlowEntry> {
-        let map = match self.map.read() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        map.get(key).cloned()
-    }
-
-    /// Race fallback: find any flow by (protocol, local port).
-    pub fn get_by_local_port(&self, protocol: u8, local_port: u16) -> Option<FlowEntry> {
-        let map = match self.map.read() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        map.iter()
-            .find(|(k, _)| k.protocol == protocol && k.local_port == local_port)
-            .map(|(_, v)| v.clone())
-    }
-
-    pub fn remove(&self, key: &FlowKey) {
-        let mut map = match self.map.write() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        map.remove(key);
-    }
-
-    pub fn count_by_rule(&self) -> HashMap<String, usize> {
-        let map = match self.map.read() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for entry in map.values() {
-            *counts.entry(entry.rule_id.clone()).or_default() += 1;
-        }
-        counts
-    }
-
-    pub fn sweep_stale(&self) {
-        let mut map = match self.map.write() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        map.retain(|_, entry| entry.inserted_at.elapsed() < FLOW_STALE_AFTER);
     }
 }
 
@@ -734,17 +628,6 @@ pub struct WindivertCapture {
 }
 
 const DNS_WORKER_THREADS: usize = 4;
-
-/// Options for opening a live capture (dynamic filter branches + DNS).
-#[derive(Debug, Default)]
-pub struct CaptureOpenOpts {
-    pub udp_fake_active: bool,
-    pub dns_active: bool,
-    pub dns_tx: Option<std::sync::mpsc::SyncSender<DnsJob>>,
-    pub dns_rx: Option<std::sync::mpsc::Receiver<DnsJob>>,
-    pub dns_resolver: Option<Arc<DnsResolver>>,
-    pub diag: Option<Arc<DiagLog>>,
-}
 
 impl std::fmt::Debug for WindivertCapture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1378,7 +1261,11 @@ mod tests {
             remote_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
             remote_port: 443,
         };
-        table.insert(key.clone(), "discord".to_string(), DpiProfile::default());
+        table.insert(
+            key.clone(),
+            "discord".to_string(),
+            byproc_core::DpiProfile::default(),
+        );
         assert!(table.get(&key).is_some());
         assert!(table.get_by_local_port(6, 50000).is_some());
         assert_eq!(table.count_by_rule().get("discord"), Some(&1));
