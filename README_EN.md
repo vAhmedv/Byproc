@@ -30,7 +30,7 @@
   <a href="#quick-start-windows"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64"></a>
   <a href="#linux-one-line-install"><img src="https://img.shields.io/badge/Linux-x86__64%20(static%20musl)-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux x86_64"></a>
   <a href="https://github.com/vAhmedv/Byproc/releases/latest"><img src="https://img.shields.io/badge/size-3.6%20MiB%20Win%20%7C%202.3%20MiB%20Linux-059669?style=flat-square" alt="Binary size"></a>
-  <a href="#build-from-source"><img src="https://img.shields.io/badge/tests-126%2F126%20passing-16A34A?style=flat-square" alt="Tests"></a>
+  <a href="#build-from-source"><img src="https://img.shields.io/badge/tests-127%2F127%20passing-16A34A?style=flat-square" alt="Tests"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License"></a>
 </p>
 
@@ -54,7 +54,7 @@
 | **Games / Unlisted Apps** | **Zero touch** (kernel fast-path, never diverted to userspace) |
 | **Footprint When Stopped** | **Windows:** `sc.exe query WinDivert == 1060` · **Linux:** `table inet byproc` deleted atomically |
 | **Auto-Tune Ladder** | **20 candidates** + **Smart TTL** calibration + multi-target confirmation |
-| **Test Suite** | **`126 / 126`** unit & integration tests, **0 clippy warnings** |
+| **Test Suite** | **`127 / 127`** unit & integration tests, **0 clippy warnings** |
 
 ---
 

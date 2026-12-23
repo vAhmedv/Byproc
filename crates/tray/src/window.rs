@@ -11,8 +11,9 @@ use crate::state::{
     DriverConflict, RuleRowSummary, UiPrefs, UiState,
 };
 use crate::sys_ui::{
-    copy_to_clipboard, open_folder, pick_exe_file, probe_byproc_service, probe_driver_conflict,
-    probe_local_files, program_data_dir, run_engine_elevated, wide_nul,
+    copy_to_clipboard, format_conflict_prompt, open_folder, pick_exe_file, probe_byproc_service,
+    probe_conflicting_services, probe_driver_conflict, probe_local_files, program_data_dir,
+    run_engine_elevated, wide_nul,
 };
 use crate::theme::{
     self, banner_colors, build_app_icon_rgba, create_hicon_from_rgba, destroy_hicon,
@@ -55,18 +56,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_READONLY, GWLP_WNDPROC, HICON, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW, IDYES, LBN_DBLCLK,
-    LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED,
-    LB_ADDSTRING, LB_ERR, LB_GETCURSEL, LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL,
-    LB_SETITEMHEIGHT, LB_SETTOPINDEX, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
-    MB_YESNO, MF_CHECKED, MF_GRAYED, MF_STRING, MINMAXINFO, MSG, SM_CXICON, SM_CXSCREEN,
-    SM_CXSMICON, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_MEASUREITEM, WM_MOUSEMOVE, WM_PAINT,
-    WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    ES_READONLY, GWLP_WNDPROC, HICON, HMENU, ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW, IDNO,
+    IDYES, LBN_DBLCLK, LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
+    LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_ERR, LB_GETCURSEL, LB_GETTOPINDEX, LB_RESETCONTENT,
+    LB_SETCURSEL, LB_SETITEMHEIGHT, LB_SETTOPINDEX, MB_ICONERROR, MB_ICONINFORMATION,
+    MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MF_CHECKED, MF_GRAYED, MF_STRING, MINMAXINFO,
+    MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_MEASUREITEM, WM_MOUSEMOVE,
+    WM_PAINT, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 pub const MAIN_WINDOW_CLASS: &str = "ByprocMainWindow";
@@ -1622,7 +1623,30 @@ fn render(ctx: &AppContext) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConflictAction {
+    Keep,
+    CleanFirst,
+}
+
+fn build_service_args(base_arg: &str, conflict_action: ConflictAction) -> String {
+    if conflict_action == ConflictAction::CleanFirst && base_arg != "--clean-driver-conflict" {
+        format!("--clean-driver-conflict {base_arg}")
+    } else {
+        base_arg.to_string()
+    }
+}
+
 fn spawn_service_op(ctx: &'static AppContext, arg: &'static str, ok_msg: &'static str) {
+    spawn_service_op_with_cleanup(ctx, arg, ok_msg, ConflictAction::Keep);
+}
+
+fn spawn_service_op_with_cleanup(
+    ctx: &'static AppContext,
+    arg: &'static str,
+    ok_msg: &'static str,
+    conflict_action: ConflictAction,
+) {
     let hwnd_addr = {
         let mut ui = lock_ui(ctx);
         ui.busy = true;
@@ -1644,10 +1668,11 @@ fn spawn_service_op(ctx: &'static AppContext, arg: &'static str, ok_msg: &'stati
             let res = if crate::bundle::IS_STANDALONE && is_install {
                 match crate::bundle::extract_to_temp() {
                     Ok(extracted) => {
-                        let args = std::env::current_exe().ok().map_or_else(
+                        let base_args = std::env::current_exe().ok().map_or_else(
                             || "--install-bundle".to_string(),
                             |me| format!("--install-bundle --ui-source \"{}\"", me.display()),
                         );
+                        let args = build_service_args(&base_args, conflict_action);
                         let outcome = run_engine_elevated(&extracted.engine_exe, &args, hwnd)
                             .map(|()| ok_msg.to_string());
                         drop(extracted);
@@ -1681,7 +1706,8 @@ fn spawn_service_op(ctx: &'static AppContext, arg: &'static str, ok_msg: &'stati
                     }
                 }
             } else if let Some(engine_exe) = local_engine {
-                run_engine_elevated(&engine_exe, arg, hwnd).map(|()| ok_msg.to_string())
+                let args = build_service_args(arg, conflict_action);
+                run_engine_elevated(&engine_exe, &args, hwnd).map(|()| ok_msg.to_string())
             } else {
                 Err(
                     "byproc-engine.exe bulunamadı. Byproc.exe ile aynı klasörde olmalı."
@@ -2020,6 +2046,41 @@ fn copy_support_report(ctx: &AppContext) {
     }
 }
 
+fn prompt_conflicting_dpi_removal(ctx: &AppContext) -> Option<ConflictAction> {
+    let services = probe_conflicting_services();
+    let local = probe_local_files();
+    let foreign_driver = match probe_driver_conflict(&local) {
+        DriverConflict::ForeignDriver { path } => Some(path),
+        DriverConflict::None => None,
+    };
+    if services.is_empty() && foreign_driver.is_none() {
+        return Some(ConflictAction::Keep);
+    }
+    let hwnd = lock_ui(ctx).hwnd;
+    let body = wide_nul(&format_conflict_prompt(
+        &services,
+        foreign_driver.as_deref(),
+    ));
+    let title = wide_nul("Çakışan DPI Araçları Bulundu");
+    // SAFETY: modal Yes/No/Cancel confirmation dialog with NUL-terminated strings.
+    let ans = unsafe {
+        MessageBoxW(
+            hwnd,
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_YESNOCANCEL | MB_ICONWARNING,
+        )
+    };
+    if ans == IDYES {
+        Some(ConflictAction::CleanFirst)
+    } else if ans == IDNO {
+        Some(ConflictAction::Keep)
+    } else {
+        let _ = IDCANCEL;
+        None
+    }
+}
+
 fn handle_install_click(ctx: &'static AppContext) {
     let (installed, running, mismatch, updating) = {
         let s = lock_state(&ctx.state);
@@ -2030,20 +2091,30 @@ fn handle_install_click(ctx: &'static AppContext) {
             s.update_available(),
         )
     };
+    let Some(conflict_action) = prompt_conflicting_dpi_removal(ctx) else {
+        return;
+    };
     if installed && !running && !mismatch && !updating {
-        spawn_service_op(ctx, "--start-service", "Hizmet başlatıldı.");
+        let msg = if conflict_action == ConflictAction::CleanFirst {
+            "Çakışan araçlar kaldırıldı ve ByprocService başlatıldı."
+        } else {
+            "Hizmet başlatıldı."
+        };
+        spawn_service_op_with_cleanup(ctx, "--start-service", msg, conflict_action);
     } else if updating {
-        spawn_service_op(
-            ctx,
-            "--install-service",
-            "ByprocService yeni sürüme güncellendi ve başlatıldı.",
-        );
+        let msg = if conflict_action == ConflictAction::CleanFirst {
+            "Çakışan araçlar kaldırıldı ve ByprocService yeni sürüme güncellendi."
+        } else {
+            "ByprocService yeni sürüme güncellendi ve başlatıldı."
+        };
+        spawn_service_op_with_cleanup(ctx, "--install-service", msg, conflict_action);
     } else {
-        spawn_service_op(
-            ctx,
-            "--install-service",
-            "ByprocService kuruldu ve sessizce çalışmaya başladı.",
-        );
+        let msg = if conflict_action == ConflictAction::CleanFirst {
+            "Çakışan araçlar kaldırıldı; ByprocService kuruldu ve sessizce çalışmaya başladı."
+        } else {
+            "ByprocService kuruldu ve sessizce çalışmaya başladı."
+        };
+        spawn_service_op_with_cleanup(ctx, "--install-service", msg, conflict_action);
     }
 }
 
@@ -2127,7 +2198,7 @@ fn open_presets_menu(ctx: &'static AppContext) {
 fn handle_clean_conflict_click(ctx: &'static AppContext) {
     let hwnd = lock_ui(ctx).hwnd;
     let body = wide_nul(
-        "Farklı imzalı WinDivert sürücüsü / çakışan DPI hizmeti (GoodbyeDPI / SplitWire) durdurulup temizlensin mi?\n\nSistem DNS veya proxy ayarlarınıza dokunulmaz.",
+        "Farklı imzalı WinDivert sürücüsü / çakışan DPI hizmetleri (GoodbyeDPI / zapret / SplitWire) durdurulup kaldırılsın mı?\n\nSistem DNS veya proxy ayarlarınıza dokunulmaz.",
     );
     let title = wide_nul("Sürücü Çakışmasını Çöz");
     // SAFETY: modal confirmation dialog.

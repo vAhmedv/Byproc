@@ -321,7 +321,7 @@ pub fn start_service() -> Result<String, String> {
 /// Known conflicting DPI services that may keep a foreign-signed `WinDivert` driver loaded.
 const CONFLICTING_DPI_SERVICES: [&str; 4] = ["GoodbyeDPI", "zapret", "winws", "splitwire"];
 
-/// Stop known conflicting DPI services (if running) and stop/delete the
+/// Stop and remove known conflicting DPI services, then stop/delete the
 /// `WinDivert` driver service so Byproc can load its own signed driver cleanly.
 /// Never modifies unrelated services, Registry proxy, DNS, or `hosts`.
 pub fn clean_driver_conflict() -> Result<String, String> {
@@ -329,7 +329,19 @@ pub fn clean_driver_conflict() -> Result<String, String> {
         .map_err(|e| elevated_hint("open SCM", e))?;
     let mut cleaned: Vec<&'static str> = Vec::new();
     for name in CONFLICTING_DPI_SERVICES {
-        if let Ok(svc) =
+        let access = ServiceAccess::STOP | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE;
+        if let Ok(svc) = manager.open_service(name, access) {
+            if let Ok(status) = svc.query_status() {
+                if status.current_state != ServiceState::Stopped {
+                    let _ = svc.stop();
+                    wait_service_stopped(&svc);
+                }
+            }
+            if svc.delete().is_ok() {
+                info!(service = name, "removed conflicting DPI service");
+            }
+            cleaned.push(name);
+        } else if let Ok(svc) =
             manager.open_service(name, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)
         {
             if let Ok(status) = svc.query_status() {

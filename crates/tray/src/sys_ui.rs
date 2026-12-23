@@ -213,6 +213,60 @@ pub fn program_files_dir() -> PathBuf {
         .join("Byproc")
 }
 
+/// Known conflicting DPI services checked before installing/starting Byproc.
+pub const CONFLICTING_DPI_SERVICES: [&str; 4] = ["GoodbyeDPI", "zapret", "winws", "splitwire"];
+
+/// One installed conflicting DPI service discovered via read-only SCM query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictingService {
+    pub name: &'static str,
+    pub running: bool,
+}
+
+/// Detect installed conflicting DPI services (`GoodbyeDPI`, `zapret`, `winws`,
+/// `splitwire`). Read-only; requires no Administrator rights.
+pub fn probe_conflicting_services() -> Vec<ConflictingService> {
+    let mut found = Vec::new();
+    for name in CONFLICTING_DPI_SERVICES {
+        if let Some((state, _)) = query_service_raw(name) {
+            found.push(ConflictingService {
+                name,
+                running: state == SERVICE_RUNNING,
+            });
+        }
+    }
+    found
+}
+
+/// Build the user-facing confirmation text asking permission before stopping
+/// and removing detected conflicting DPI tools/drivers.
+pub fn format_conflict_prompt(
+    services: &[ConflictingService],
+    foreign_driver: Option<&str>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("Bilgisayarınızda Byproc ile çakışabilecek şu araçlar bulundu:\n\n");
+    for svc in services {
+        let state = if svc.running {
+            "çalışıyor"
+        } else {
+            "kurulu"
+        };
+        let _ = writeln!(out, "• {name} ({state})", name = svc.name);
+    }
+    if let Some(path) = foreign_driver {
+        let _ = writeln!(out, "• Farklı WinDivert sürücüsü ({path})");
+    }
+    out.push_str(
+        "\nByproc ile çakışmaması için bunlar durdurulup kaldırılsın mı?\n\n\
+         Evet: Kaldır ve Byproc'u kur\n\
+         Hayır: Dokunmadan devam et\n\
+         İptal: Kurulumu iptal et\n\n\
+         Sistem DNS veya proxy ayarlarınıza dokunulmaz.",
+    );
+    out
+}
+
 /// Detect whether a foreign `WinDivert64.sys` (e.g. `SplitWire` / `GoodbyeDPI`)
 /// is currently registered/running, which would cause an `os error 5` clash.
 pub fn probe_driver_conflict(local_files: &LocalFiles) -> DriverConflict {
@@ -428,4 +482,40 @@ pub fn copy_to_clipboard(hwnd: HWND, text: &str) -> Result<(), String> {
         return Err("Panoya kopyalanamadı.".to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_conflict_prompt, ConflictingService};
+
+    #[test]
+    fn conflict_prompt_lists_services_and_driver_cleanly() {
+        let svcs = [
+            ConflictingService {
+                name: "GoodbyeDPI",
+                running: true,
+            },
+            ConflictingService {
+                name: "zapret",
+                running: false,
+            },
+        ];
+        let text = format_conflict_prompt(&svcs, Some(r"C:\SplitWire\WinDivert64.sys"));
+        assert!(
+            text.contains("GoodbyeDPI (çalışıyor)"),
+            "missing running service label"
+        );
+        assert!(
+            text.contains("zapret (kurulu)"),
+            "missing stopped service label"
+        );
+        assert!(
+            text.contains(r"C:\SplitWire\WinDivert64.sys"),
+            "missing foreign driver path"
+        );
+        assert!(
+            text.contains("durdurulup kaldırılsın mı?"),
+            "missing confirmation question"
+        );
+    }
 }

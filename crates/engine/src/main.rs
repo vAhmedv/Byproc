@@ -232,6 +232,23 @@ fn try_diag_cmd(args: &Args) -> Option<Result<(), Box<dyn Error>>> {
     None
 }
 
+fn maybe_clean_conflict(args: &Args) -> Result<bool, Box<dyn Error>> {
+    if !args.clean_driver_conflict {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        let msg =
+            service_ctrl::clean_driver_conflict().map_err(|e| -> Box<dyn Error> { e.into() })?;
+        info!("{msg}");
+        Ok(!args.install_bundle && !args.install_service && !args.start_service)
+    }
+    #[cfg(unix)]
+    {
+        Err("--clean-driver-conflict is Windows/WinDivert only".into())
+    }
+}
+
 fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     #[cfg(unix)]
     if let Some(cmd) = &args.cmd {
@@ -255,6 +272,9 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     if let Some(res) = try_diag_cmd(args) {
         return res;
     }
+    if maybe_clean_conflict(args)? {
+        return Ok(());
+    }
     #[cfg(windows)]
     if args.install_bundle {
         let message = service_ctrl::install_bundle_to_program_files(args.ui_source.as_deref())
@@ -268,17 +288,6 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     }
     if let Some(res) = try_service_cmd(args) {
         return res;
-    }
-    #[cfg(windows)]
-    if args.clean_driver_conflict {
-        let message =
-            service_ctrl::clean_driver_conflict().map_err(|e| -> Box<dyn Error> { e.into() })?;
-        info!("{message}");
-        return Ok(());
-    }
-    #[cfg(unix)]
-    if args.clean_driver_conflict {
-        return Err("--clean-driver-conflict is Windows/WinDivert only".into());
     }
     if args.service {
         #[cfg(windows)]
