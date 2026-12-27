@@ -13,10 +13,34 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_LINES: usize = 200;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 
+/// Whether disk writes to `engine.log` are enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileLogMode {
+    Disabled,
+    Enabled,
+}
+
+impl FileLogMode {
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
+impl From<bool> for FileLogMode {
+    fn from(enabled: bool) -> Self {
+        if enabled {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
     lines: VecDeque<String>,
     file_path: Option<PathBuf>,
+    file_mode: FileLogMode,
 }
 
 #[derive(Debug)]
@@ -32,12 +56,38 @@ impl Default for DiagLog {
 
 impl DiagLog {
     pub fn new(file_path: Option<PathBuf>) -> Self {
+        let mode = FileLogMode::from(file_path.is_some());
+        Self::with_file_mode(file_path, mode)
+    }
+
+    /// Construct a ring log whose disk file backing starts enabled or disabled.
+    /// When `file_mode` is [`FileLogMode::Disabled`], nothing is written to disk
+    /// (and no file is created) while the bounded in-memory ring buffer stays live.
+    pub fn with_file_mode(file_path: Option<PathBuf>, file_mode: FileLogMode) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 lines: VecDeque::with_capacity(MAX_LINES),
                 file_path,
+                file_mode,
             }),
         }
+    }
+
+    /// Dynamically enable or disable writing log lines to `engine.log`.
+    pub fn set_file_mode(&self, mode: FileLogMode) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.file_mode = mode;
+    }
+
+    pub fn file_enabled(&self) -> bool {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.file_mode.is_enabled()
     }
 
     pub fn info(&self, msg: impl AsRef<str>) {
@@ -70,8 +120,10 @@ impl DiagLog {
             let _ = guard.lines.pop_front();
         }
         guard.lines.push_back(line.clone());
-        if let Some(path) = guard.file_path.as_deref() {
-            append_capped(path, &line);
+        if guard.file_mode.is_enabled() {
+            if let Some(path) = guard.file_path.as_deref() {
+                append_capped(path, &line);
+            }
         }
     }
 }
@@ -131,6 +183,34 @@ mod tests {
         log.warn("hello diag");
         let content = fs::read_to_string(&path).expect("log file created");
         assert!(content.contains("[WARN] hello diag"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opt_in_file_backing_skips_disk_until_enabled() {
+        let dir =
+            std::env::temp_dir().join(format!("byproc-diag-optin-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("engine.log");
+        let log = DiagLog::with_file_mode(Some(path.clone()), FileLogMode::Disabled);
+
+        log.info("memory only");
+        assert!(!path.exists(), "disabled log must not create engine.log");
+        assert_eq!(log.snapshot().len(), 1);
+        assert!(!log.file_enabled());
+
+        log.set_file_mode(FileLogMode::Enabled);
+        assert!(log.file_enabled());
+        log.warn("persisted");
+        let content = fs::read_to_string(&path).expect("log file created after opt-in");
+        assert!(content.contains("[WARN] persisted"));
+        assert!(!content.contains("memory only"));
+
+        log.set_file_mode(FileLogMode::Disabled);
+        log.error("after disable");
+        let after = fs::read_to_string(&path).expect("existing log readable");
+        assert!(!after.contains("after disable"));
+        assert_eq!(log.snapshot().len(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

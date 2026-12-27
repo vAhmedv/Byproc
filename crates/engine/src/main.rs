@@ -117,6 +117,8 @@ enum ControlCmd {
     Autotune,
     /// Print recent diagnostic log lines.
     Logs,
+    /// Print a full plain-text support report (status, rules, logs).
+    Report,
     /// List active running applications.
     Apps,
     /// Gracefully shut down the running engine.
@@ -263,6 +265,7 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
             ControlCmd::Resume => CliAction::Resume,
             ControlCmd::Autotune => CliAction::AutoTune,
             ControlCmd::Logs => CliAction::Logs,
+            ControlCmd::Report => CliAction::Report,
             ControlCmd::Apps => CliAction::Apps,
             ControlCmd::Shutdown => CliAction::Shutdown,
         };

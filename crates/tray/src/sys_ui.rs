@@ -30,7 +30,8 @@ use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetExitCodeProcess, WaitForSingleObject, INFINITE,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -397,6 +398,42 @@ pub fn pick_exe_file(hwnd: HWND) -> Option<String> {
     PathBuf::from(full)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
+}
+
+/// Show native Windows save dialog for exporting a plain-text support report.
+pub fn pick_save_report_file(hwnd: HWND) -> Option<PathBuf> {
+    let filter: Vec<u16> = "Metin Dosyası (*.txt)\0*.txt\0Tüm Dosyalar (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let default_ext = wide_nul("txt");
+    let mut path_buf = vec![0u16; 1024];
+    let default_name = wide_nul("byproc-rapor.txt");
+    let copy_len = default_name.len().min(path_buf.len());
+    path_buf[..copy_len].copy_from_slice(&default_name[..copy_len]);
+    let title = wide_nul("Destek raporunu kaydet");
+
+    // SAFETY: OPENFILENAMEW is plain POD; zeroed is valid before setting lStructSize.
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = u32::try_from(std::mem::size_of::<OPENFILENAMEW>()).unwrap_or(0);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = path_buf.as_mut_ptr();
+    ofn.nMaxFile = u32::try_from(path_buf.len()).unwrap_or(0);
+    ofn.lpstrDefExt = default_ext.as_ptr();
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    // SAFETY: all pointers outlive the synchronous modal dialog call.
+    let ok = unsafe { GetSaveFileNameW(&raw mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let full = wide_to_string(&path_buf);
+    if full.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(full))
+    }
 }
 
 /// Shared service data directory (`%ProgramData%\Byproc`).

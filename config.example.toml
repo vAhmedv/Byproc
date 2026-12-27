@@ -3,6 +3,9 @@
 # NOTE: your live config.toml may hold proxy credentials; never commit it.
 
 version = 1
+# Local diagnostic log file (`engine.log`). Enabled by default so errors are
+# easy to diagnose; toggle off in the UI or set to `false` to stop disk writes.
+diagnostics_log = true
 
 # Discord (Electron apps keep installing into versioned subfolders such as
 # app-1.0.123 — the glob below survives those updates). The Squirrel

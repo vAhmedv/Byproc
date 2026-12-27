@@ -11,9 +11,9 @@ use crate::state::{
     DriverConflict, RuleRowSummary, UiPrefs, UiState,
 };
 use crate::sys_ui::{
-    copy_to_clipboard, format_conflict_prompt, open_folder, pick_exe_file, probe_byproc_service,
-    probe_conflicting_services, probe_driver_conflict, probe_local_files, program_data_dir,
-    run_engine_elevated, wide_nul,
+    copy_to_clipboard, format_conflict_prompt, open_folder, pick_exe_file, pick_save_report_file,
+    probe_byproc_service, probe_conflicting_services, probe_driver_conflict, probe_local_files,
+    program_data_dir, run_engine_elevated, wide_nul,
 };
 use crate::theme::{
     self, banner_colors, build_app_icon_rgba, create_hicon_from_rgba, destroy_hicon,
@@ -55,19 +55,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsDialogMessageW, KillTimer, LoadCursorW, MessageBoxW, MoveWindow, PostMessageW,
     PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_READONLY, GWLP_WNDPROC, HICON, HMENU, ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW, IDNO,
-    IDYES, LBN_DBLCLK, LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
-    LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_ERR, LB_GETCURSEL, LB_GETTOPINDEX, LB_RESETCONTENT,
-    LB_SETCURSEL, LB_SETITEMHEIGHT, LB_SETTOPINDEX, MB_ICONERROR, MB_ICONINFORMATION,
-    MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MF_CHECKED, MF_GRAYED, MF_STRING, MINMAXINFO,
-    MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
-    SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_MEASUREITEM, WM_MOUSEMOVE,
-    WM_PAINT, WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BM_SETCHECK, BN_CLICKED, BS_CHECKBOX, BS_OWNERDRAW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
+    GWLP_WNDPROC, HICON, HMENU, ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW, IDNO, IDYES, LBN_DBLCLK,
+    LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED,
+    LB_ADDSTRING, LB_ERR, LB_GETCURSEL, LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL,
+    LB_SETITEMHEIGHT, LB_SETTOPINDEX, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MB_YESNO, MB_YESNOCANCEL, MF_CHECKED, MF_GRAYED, MF_STRING, MINMAXINFO, MSG, SM_CXICON,
+    SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_MEASUREITEM, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETFONT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 pub const MAIN_WINDOW_CLASS: &str = "ByprocMainWindow";
@@ -110,6 +110,8 @@ const ID_BTN_RULE_PRESETS: i32 = 116;
 const ID_BTN_RULE_CHILDREN: i32 = 117;
 const ID_BTN_RULE_TUNE: i32 = 118;
 const ID_CHK_AUTOSCROLL: i32 = 119;
+const ID_BTN_SAVE_LOG: i32 = 120;
+const ID_CHK_DIAG_LOG: i32 = 121;
 const ID_BTN_PICK_ADD: i32 = 201;
 const ID_BTN_PICK_CANCEL: i32 = 202;
 const ID_LIST_PICK: i32 = 203;
@@ -232,10 +234,12 @@ struct WindowHandles {
     btn_rule_delete: HWND,
     edit_log: HWND,
     btn_copy_log: HWND,
+    btn_save_log: HWND,
     btn_open_logs: HWND,
     btn_refresh_log: HWND,
     chk_autoscroll: HWND,
     chk_tray: HWND,
+    chk_diag_log: HWND,
     // Picker window controls
     picker_hwnd: HWND,
     picker_list: HWND,
@@ -287,10 +291,12 @@ impl Default for WindowHandles {
             btn_rule_delete: std::ptr::null_mut(),
             edit_log: std::ptr::null_mut(),
             btn_copy_log: std::ptr::null_mut(),
+            btn_save_log: std::ptr::null_mut(),
             btn_open_logs: std::ptr::null_mut(),
             btn_refresh_log: std::ptr::null_mut(),
             chk_autoscroll: std::ptr::null_mut(),
             chk_tray: std::ptr::null_mut(),
+            chk_diag_log: std::ptr::null_mut(),
             picker_hwnd: std::ptr::null_mut(),
             picker_list: std::ptr::null_mut(),
             picker_btn_add: std::ptr::null_mut(),
@@ -507,7 +513,7 @@ fn repaint_children(ctls: &[HWND]) {
     }
 }
 
-fn collect_layout_children(ui: &WindowHandles) -> [HWND; 18] {
+fn collect_layout_children(ui: &WindowHandles) -> [HWND; 20] {
     [
         ui.btn_clean_conflict,
         ui.btn_install,
@@ -525,8 +531,10 @@ fn collect_layout_children(ui: &WindowHandles) -> [HWND; 18] {
         ui.edit_log,
         ui.chk_autoscroll,
         ui.btn_copy_log,
+        ui.btn_save_log,
         ui.btn_open_logs,
         ui.btn_refresh_log,
+        ui.chk_diag_log,
     ]
 }
 
@@ -873,18 +881,19 @@ fn layout_rules_and_logs(
     };
     let lh_y = ly + scale(7, d);
     let lbtn_h = scale(24, d);
-    let lbtn_gap = scale(6, d);
+    let lbtn_gap = scale(5, d);
     let mut lx = ui.layout.logs_card.right - card_pad;
     for (ctl, w) in [
-        (ui.btn_refresh_log, scale(62, d)),
-        (ui.btn_open_logs, scale(62, d)),
-        (ui.btn_copy_log, scale(108, d)),
+        (ui.btn_refresh_log, scale(54, d)),
+        (ui.btn_open_logs, scale(52, d)),
+        (ui.btn_save_log, scale(84, d)),
+        (ui.btn_copy_log, scale(66, d)),
     ] {
         lx -= w;
         move_ctl(ctl, lx, lh_y, w, lbtn_h);
         lx -= lbtn_gap;
     }
-    let w_auto = scale(116, d);
+    let w_auto = scale(112, d);
     lx -= w_auto + scale(4, d);
     move_ctl(ui.chk_autoscroll, lx, lh_y, w_auto, lbtn_h);
 
@@ -994,9 +1003,13 @@ fn compute_layout(ui: &mut WindowHandles, client_w: i32, client_h: i32, banner: 
     };
     y += tune_h + gap;
 
-    let footer_h = scale(26, d);
-    let footer_y = (client_h - scale(10, d) - footer_h).max(y + scale(180, d));
-    move_ctl(ui.chk_tray, pad, footer_y, scale(320, d), footer_h);
+    let footer_h = scale(24, d);
+    let hint_h = scale(16, d);
+    let footer_y = (client_h - scale(8, d) - hint_h - footer_h).max(y + scale(180, d));
+    move_ctl(ui.chk_tray, pad, footer_y, scale(206, d), footer_h);
+    let diag_x = pad + scale(216, d);
+    let diag_w = (pad + inner_w - diag_x).max(scale(220, d));
+    move_ctl(ui.chk_diag_log, diag_x, footer_y, diag_w, footer_h);
     layout_rules_and_logs(ui, pad, inner_w, y, footer_y, gap);
     ui.layout.client_w = client_w;
     ui.layout.client_h = client_h;
@@ -1338,10 +1351,10 @@ fn paint_main_surface(hdc: HDC, ui: &WindowHandles, snapshot: &UiState) {
     );
 
     let hint_r = RECT {
-        left: ui.layout.logs_card.left + scale(330, d),
-        top: ui.layout.client_h - scale(36, d),
+        left: ui.layout.logs_card.left,
+        top: ui.layout.client_h - scale(24, d),
         right: ui.layout.logs_card.right,
-        bottom: ui.layout.client_h - scale(10, d),
+        bottom: ui.layout.client_h - scale(6, d),
     };
     draw_text_line(
         hdc,
@@ -1610,16 +1623,34 @@ fn render(ctx: &AppContext) {
     unsafe {
         SendMessageW(ui.chk_autoscroll, BM_SETCHECK, auto_val, 0);
     }
+    let diag_val = if snapshot.connected && snapshot.config.diagnostics_log {
+        BST_CHECKED_VAL
+    } else {
+        BST_UNCHECKED_VAL
+    };
+    // SAFETY: valid checkbox HWND.
+    unsafe {
+        SendMessageW(ui.chk_diag_log, BM_SETCHECK, diag_val, 0);
+    }
+    set_control_state(
+        ui.chk_diag_log,
+        if snapshot.connected && !ui.busy {
+            ControlState::Enabled
+        } else {
+            ControlState::Disabled
+        },
+    );
 
     sync_tray(&mut ui, &snapshot);
     let main_hwnd = ui.hwnd;
     let chk_tray = ui.chk_tray;
+    let chk_diag_log = ui.chk_diag_log;
     let to_repaint = layout_changed.then(|| collect_layout_children(&ui));
     drop(ui);
     invalidate_all(main_hwnd);
     if let Some(ctls) = to_repaint {
         repaint_children(&ctls);
-        repaint_children(&[chk_tray]);
+        repaint_children(&[chk_tray, chk_diag_log]);
     }
 }
 
@@ -1774,6 +1805,7 @@ fn mutate_rules(ctx: &AppContext, f: impl FnOnce(&mut AppConfig) -> bool) {
             return;
         }
         s.active_rules = s.config.rules.iter().filter(|r| r.enabled).count();
+        s.config_epoch = s.config_epoch.wrapping_add(1);
         s.version += 1;
         s.config.clone()
     };
@@ -2046,6 +2078,27 @@ fn copy_support_report(ctx: &AppContext) {
     }
 }
 
+fn save_support_report(ctx: &AppContext) {
+    let (hwnd, report) = {
+        let hwnd = lock_ui(ctx).hwnd;
+        let report = lock_state(&ctx.state).build_support_report();
+        (hwnd, report)
+    };
+    let Some(path) = pick_save_report_file(hwnd) else {
+        return;
+    };
+    match std::fs::write(&path, report.as_bytes()) {
+        Ok(()) => show_info(
+            ctx,
+            &format!(
+                "Destek raporu kaydedildi:\n{}\n\nBu dosyada parola veya kişisel klasör adı yer almaz.",
+                path.display()
+            ),
+        ),
+        Err(e) => show_msg(ctx, &format!("Rapor dosyası kaydedilemedi: {e}")),
+    }
+}
+
 fn prompt_conflicting_dpi_removal(ctx: &AppContext) -> Option<ConflictAction> {
     let services = probe_conflicting_services();
     let local = probe_local_files();
@@ -2269,6 +2322,7 @@ fn handle_command(ctx: &'static AppContext, id: i32, notify_code: u16) {
             let _ = ctx.cmd_tx.send(TrayCommand::RunAutoTune);
         }
         ID_BTN_COPY_LOG => copy_support_report(ctx),
+        ID_BTN_SAVE_LOG => save_support_report(ctx),
         ID_BTN_OPEN_LOGS => open_folder(&program_data_dir()),
         ID_BTN_REFRESH_LOG => {
             let _ = ctx.cmd_tx.send(TrayCommand::RefreshLogs);
@@ -2293,30 +2347,56 @@ fn handle_command(ctx: &'static AppContext, id: i32, notify_code: u16) {
             }
         }
         ID_BTN_RULE_PRESETS => open_presets_menu(ctx),
-        ID_CHK_AUTOSCROLL => {
-            let chk_hwnd = lock_ui(ctx).chk_autoscroll;
-            // SAFETY: valid checkbox HWND queried outside `ui` mutex.
-            let checked = unsafe {
-                SendMessageW(chk_hwnd, BM_GETCHECK, 0, 0).cast_unsigned() == BST_CHECKED_VAL
-            };
-            lock_state(&ctx.state).auto_scroll_logs = checked;
+        ID_CHK_AUTOSCROLL if notify_code == u16::try_from(BN_CLICKED).unwrap_or(0) => {
+            let mut s = lock_state(&ctx.state);
+            s.auto_scroll_logs = !s.auto_scroll_logs;
+            drop(s);
             render(ctx);
         }
-        ID_CHK_TRAY => {
-            let chk_hwnd = lock_ui(ctx).chk_tray;
-            // SAFETY: valid checkbox HWND queried outside `ui` mutex.
-            let checked = unsafe {
-                SendMessageW(chk_hwnd, BM_GETCHECK, 0, 0).cast_unsigned() == BST_CHECKED_VAL
-            };
-            lock_state(&ctx.state).show_tray_icon = checked;
-            UiPrefs {
-                show_tray_icon: checked,
-            }
-            .save(&ctx.prefs_path);
-            render(ctx);
+        ID_CHK_TRAY if notify_code == u16::try_from(BN_CLICKED).unwrap_or(0) => {
+            toggle_tray_pref(ctx);
+        }
+        ID_CHK_DIAG_LOG if notify_code == u16::try_from(BN_CLICKED).unwrap_or(0) => {
+            toggle_diag_log_pref(ctx);
         }
         _ => {}
     }
+}
+
+fn toggle_tray_pref(ctx: &AppContext) {
+    let checked = {
+        let mut s = lock_state(&ctx.state);
+        s.show_tray_icon = !s.show_tray_icon;
+        s.show_tray_icon
+    };
+    UiPrefs {
+        show_tray_icon: checked,
+    }
+    .save(&ctx.prefs_path);
+    render(ctx);
+}
+
+fn toggle_diag_log_pref(ctx: &AppContext) {
+    let (connected, needs_update) = {
+        let s = lock_state(&ctx.state);
+        (s.connected, s.connected && s.update_available())
+    };
+    if !connected {
+        render(ctx);
+        return;
+    }
+    if needs_update {
+        render(ctx);
+        show_info(
+            ctx,
+            "Bu ayarı kullanmak için arka plan hizmetini güncellemeniz gerekiyor.\n\nÜstteki \"Hizmeti Güncelle\" düğmesine tıklayın.",
+        );
+        return;
+    }
+    mutate_rules(ctx, |cfg| {
+        cfg.diagnostics_log = !cfg.diagnostics_log;
+        true
+    });
 }
 
 fn handle_tray_events(ctx: &'static AppContext) {
@@ -2508,10 +2588,12 @@ fn handle_dpi_changed(c: &AppContext, hwnd: HWND, new_dpi: u32, lparam: LPARAM) 
             (ui.btn_rule_delete, ui.fonts.small),
             (ui.edit_log, ui.fonts.mono),
             (ui.btn_copy_log, ui.fonts.small),
+            (ui.btn_save_log, ui.fonts.small),
             (ui.btn_open_logs, ui.fonts.small),
             (ui.btn_refresh_log, ui.fonts.small),
             (ui.chk_autoscroll, ui.fonts.small),
             (ui.chk_tray, ui.fonts.small),
+            (ui.chk_diag_log, ui.fonts.small),
         ];
         let row_h = isize::try_from(scale(RULE_ROW_HEIGHT, ui.dpi)).unwrap_or(46);
         (ctls, ui.list_rules, row_h)
@@ -2550,22 +2632,26 @@ fn handle_dpi_changed(c: &AppContext, hwnd: HWND, new_dpi: u32, lparam: LPARAM) 
         } else {
             BannerMode::Shown
         };
-        let (ctls, chk_tray) = if let Ok(mut ui) = c.ui.try_lock() {
+        let (ctls, chk_tray, chk_diag_log) = if let Ok(mut ui) = c.ui.try_lock() {
             let cw = ui.layout.client_w;
             let ch = ui.layout.client_h;
             if cw > 0 && ch > 0 {
                 compute_layout(&mut ui, cw, ch, banner);
-                (Some(collect_layout_children(&ui)), ui.chk_tray)
+                (
+                    Some(collect_layout_children(&ui)),
+                    ui.chk_tray,
+                    ui.chk_diag_log,
+                )
             } else {
-                (None, std::ptr::null_mut())
+                (None, std::ptr::null_mut(), std::ptr::null_mut())
             }
         } else {
-            (None, std::ptr::null_mut())
+            (None, std::ptr::null_mut(), std::ptr::null_mut())
         };
         invalidate_all(hwnd);
         if let Some(list) = ctls {
             repaint_children(&list);
-            repaint_children(&[chk_tray]);
+            repaint_children(&[chk_tray, chk_diag_log]);
         }
     }
 }
@@ -2686,16 +2772,20 @@ fn handle_resize(c: &AppContext, hwnd: HWND, lparam: LPARAM) {
         } else {
             BannerMode::Shown
         };
-        let (ctls, chk_tray) = if let Ok(mut ui) = c.ui.try_lock() {
+        let (ctls, chk_tray, chk_diag_log) = if let Ok(mut ui) = c.ui.try_lock() {
             compute_layout(&mut ui, cw, ch, banner);
-            (Some(collect_layout_children(&ui)), ui.chk_tray)
+            (
+                Some(collect_layout_children(&ui)),
+                ui.chk_tray,
+                ui.chk_diag_log,
+            )
         } else {
-            (None, std::ptr::null_mut())
+            (None, std::ptr::null_mut(), std::ptr::null_mut())
         };
         invalidate_all(hwnd);
         if let Some(list) = ctls {
             repaint_children(&list);
-            repaint_children(&[chk_tray]);
+            repaint_children(&[chk_tray, chk_diag_log]);
         }
     }
 }
@@ -3052,7 +3142,7 @@ fn build_log_controls(hwnd: HWND, inst: HINSTANCE, ui: &mut WindowHandles) {
         ChildSpec {
             class: "BUTTON",
             text: "Otomatik kaydır",
-            style: BS_AUTOCHECKBOX.cast_unsigned() | WS_TABSTOP,
+            style: BS_CHECKBOX.cast_unsigned() | WS_TABSTOP,
             id: ID_CHK_AUTOSCROLL,
             font: fn_s,
         },
@@ -3062,7 +3152,16 @@ fn build_log_controls(hwnd: HWND, inst: HINSTANCE, ui: &mut WindowHandles) {
         inst,
         ui,
         ID_BTN_COPY_LOG,
-        "Raporu Kopyala",
+        "Kopyala",
+        ButtonKind::Compact,
+        fn_s,
+    );
+    ui.btn_save_log = add_owner_btn(
+        hwnd,
+        inst,
+        ui,
+        ID_BTN_SAVE_LOG,
+        "Kaydet (.txt)",
         ButtonKind::Compact,
         fn_s,
     );
@@ -3090,8 +3189,23 @@ fn build_log_controls(hwnd: HWND, inst: HINSTANCE, ui: &mut WindowHandles) {
         ChildSpec {
             class: "BUTTON",
             text: "Sistem tepsisinde simge göster",
-            style: BS_AUTOCHECKBOX.cast_unsigned() | WS_TABSTOP,
+            style: BS_CHECKBOX.cast_unsigned() | WS_TABSTOP,
             id: ID_CHK_TRAY,
+            font: fn_s,
+        },
+    );
+    let diag_log_label = format!(
+        "Hata günlüğü kaydet ({})",
+        program_data_dir().join("engine.log").display()
+    );
+    ui.chk_diag_log = add_child(
+        hwnd,
+        inst,
+        ChildSpec {
+            class: "BUTTON",
+            text: &diag_log_label,
+            style: BS_CHECKBOX.cast_unsigned() | WS_TABSTOP,
+            id: ID_CHK_DIAG_LOG,
             font: fn_s,
         },
     );
@@ -3389,8 +3503,9 @@ pub fn run_window(
     let edit_log = local_ui.edit_log;
     let chk_autoscroll = local_ui.chk_autoscroll;
     let chk_tray = local_ui.chk_tray;
+    let chk_diag_log = local_ui.chk_diag_log;
     *lock_ui(c) = local_ui;
-    for ctl in [edit_log, chk_autoscroll, chk_tray] {
+    for ctl in [edit_log, chk_autoscroll, chk_tray, chk_diag_log] {
         // SAFETY: force full background erase now that lock-free brush addresses are stored.
         unsafe {
             InvalidateRect(ctl, std::ptr::null(), 1);

@@ -186,6 +186,9 @@ pub struct UiState {
     pub ui_version: String,
     pub engine_version: String,
     pub version: u64,
+    /// Monotonic counter bumped on optimistic local config edits so an in-flight
+    /// poll snapshot from before the edit never snaps UI controls back.
+    pub config_epoch: u64,
 }
 
 impl Default for UiState {
@@ -223,6 +226,7 @@ impl Default for UiState {
             ui_version: env!("CARGO_PKG_VERSION").to_string(),
             engine_version: String::new(),
             version: 0,
+            config_epoch: 0,
         }
     }
 }
@@ -399,6 +403,9 @@ impl UiState {
                 "Byproc klasörü taşınmış. \"Hizmet Olarak Kur\" ile güncelleyin.".to_string(),
             );
         }
+        if !self.status_message.is_empty() && self.status_is_error {
+            return (BannerTone::Error, self.status_message.clone());
+        }
         if self.install_done_notice
             && !self.autotune_running
             && !self.active_profile_name.is_empty()
@@ -412,12 +419,7 @@ impl UiState {
             );
         }
         if !self.status_message.is_empty() {
-            let tone = if self.status_is_error {
-                BannerTone::Error
-            } else {
-                BannerTone::Info
-            };
-            return (tone, self.status_message.clone());
+            return (BannerTone::Info, self.status_message.clone());
         }
         if !self.last_diagnosis.is_empty() && self.last_diagnosis.contains("IP blocked") {
             return (
@@ -555,6 +557,15 @@ impl UiState {
         let _ = writeln!(out, "Son tanı: {}", self.last_diagnosis);
         let _ = writeln!(
             out,
+            "Dosya günlüğü (engine.log): {}",
+            if self.config.diagnostics_log {
+                "açık"
+            } else {
+                "kapalı"
+            }
+        );
+        let _ = writeln!(
+            out,
             "Sayaçlar: modified={} quic_dropped={} send_failures={}",
             self.total_modified, self.total_quic_dropped, self.total_send_failures
         );
@@ -574,11 +585,12 @@ impl UiState {
                 let _ = writeln!(out, "{line}");
             }
         }
-        out
+        sanitize_report_paths(&out)
     }
 
     /// Replace runtime fields; bumps `version` and returns true if anything visible changed.
     pub fn merge_poll(&mut self, other: &Self) -> bool {
+        let adopt_config = other.config_epoch == self.config_epoch;
         let changed = self.connected != other.connected
             || self.paused != other.paused
             || self.capture_active != other.capture_active
@@ -589,8 +601,8 @@ impl UiState {
             || self.total_modified != other.total_modified
             || self.total_quic_dropped != other.total_quic_dropped
             || self.total_send_failures != other.total_send_failures
-            || self.active_rules != other.active_rules
-            || self.config != other.config
+            || (adopt_config
+                && (self.active_rules != other.active_rules || self.config != other.config))
             || self.rule_metrics != other.rule_metrics
             || self.service != other.service
             || self.driver_conflict != other.driver_conflict
@@ -617,8 +629,10 @@ impl UiState {
             self.total_modified = other.total_modified;
             self.total_quic_dropped = other.total_quic_dropped;
             self.total_send_failures = other.total_send_failures;
-            self.active_rules = other.active_rules;
-            self.config = other.config.clone();
+            if adopt_config {
+                self.active_rules = other.active_rules;
+                self.config = other.config.clone();
+            }
             self.rule_metrics.clone_from(&other.rule_metrics);
             self.service = other.service.clone();
             self.driver_conflict = other.driver_conflict.clone();
@@ -902,6 +916,51 @@ pub fn toggle_rule_children(config: &mut AppConfig, rule_id: &str) -> bool {
     }
 }
 
+/// Replace OS home-directory usernames (`C:\Users\<name>\`, `/home/<name>/`)
+/// in exported support reports so users can share diagnostics publicly without
+/// exposing their local account name.
+pub fn sanitize_report_paths(text: &str) -> String {
+    let mut out = text.to_string();
+    for (prefix, sep) in [(r"c:\users\", '\\'), ("/home/", '/')] {
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(pos) = find_ascii_ci(rest, prefix) {
+            rebuilt.push_str(&rest[..pos + prefix.len()]);
+            let after = &rest[pos + prefix.len()..];
+            if let Some(end) =
+                after.find(|c: char| c == sep || c.is_whitespace() || c == '"' || c == '\'')
+            {
+                let segment = &after[..end];
+                if segment.is_empty() || segment == "<kullanici>" {
+                    rebuilt.push_str(segment);
+                } else {
+                    rebuilt.push_str("<kullanici>");
+                }
+                rest = &after[end..];
+            } else {
+                rest = after;
+                break;
+            }
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
+    }
+    out
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || hb.len() < nb.len() {
+        return None;
+    }
+    hb.windows(nb.len()).position(|w| {
+        w.iter()
+            .zip(nb.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1130,6 +1189,90 @@ mod tests {
         s.engine_version = "0.2.2".to_string();
         assert!(!s.update_available());
         assert!(!s.warning_text().contains("Hizmeti Güncelle"));
+    }
+
+    #[test]
+    fn merge_poll_preserves_optimistic_config_when_epoch_advanced() {
+        let mut cur = UiState {
+            connected: true,
+            config_epoch: 2,
+            config: AppConfig {
+                diagnostics_log: true,
+                ..AppConfig::default()
+            },
+            ..UiState::default()
+        };
+        let stale_poll = UiState {
+            connected: true,
+            config_epoch: 1,
+            config: AppConfig {
+                diagnostics_log: false,
+                ..AppConfig::default()
+            },
+            ..UiState::default()
+        };
+        let _ = cur.merge_poll(&stale_poll);
+        assert!(
+            cur.config.diagnostics_log,
+            "stale poll from earlier epoch must not revert optimistic toggle"
+        );
+
+        let fresh_poll = UiState {
+            connected: true,
+            config_epoch: 2,
+            config: AppConfig {
+                diagnostics_log: false,
+                ..AppConfig::default()
+            },
+            ..UiState::default()
+        };
+        assert!(cur.merge_poll(&fresh_poll));
+        assert!(!cur.config.diagnostics_log);
+    }
+
+    #[test]
+    fn error_banner_takes_priority_over_install_done_notice() {
+        let s = UiState {
+            connected: true,
+            service: ServiceStateInfo::Running {
+                exe_path: r#""C:\Program Files\Byproc\byproc-engine.exe" --service"#.to_string(),
+            },
+            local_files: LocalFiles {
+                engine_exe: Some(PathBuf::from(r"C:\Program Files\Byproc\byproc-engine.exe")),
+                windivert_dll: true,
+                windivert_sys: true,
+            },
+            engine_version: env!("CARGO_PKG_VERSION").to_string(),
+            active_profile_name: "tr-disorder-seqovl".to_string(),
+            install_done_notice: true,
+            status_message: "Kural güncellenemedi: disk dolu".to_string(),
+            status_is_error: true,
+            ..UiState::default()
+        };
+        let (tone, text) = s.warning_banner();
+        assert_eq!(tone, BannerTone::Error);
+        assert!(text.contains("Kural güncellenemedi"));
+    }
+
+    #[test]
+    fn support_report_masks_user_paths_and_shows_log_toggle() {
+        let mut s = UiState::default();
+        s.config.diagnostics_log = false;
+        s.log_lines
+            .push(r"loading C:\Users\Ahmet\AppData\Roaming\Byproc\config.toml".to_string());
+        s.log_lines
+            .push("reading /home/ahmet/.config/byproc/config.toml".to_string());
+
+        let report = s.build_support_report();
+        assert!(report.contains("Dosya günlüğü (engine.log): kapalı"));
+        assert!(!report.contains(r"C:\Users\Ahmet\"));
+        assert!(report.contains(r"C:\Users\<kullanici>\AppData"));
+        assert!(!report.contains("/home/ahmet/"));
+        assert!(report.contains("/home/<kullanici>/.config"));
+
+        s.config.diagnostics_log = true;
+        let report_on = s.build_support_report();
+        assert!(report_on.contains("Dosya günlüğü (engine.log): açık"));
     }
 
     #[test]

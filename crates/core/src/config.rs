@@ -19,6 +19,11 @@ pub struct AppConfig {
     /// always. System DNS settings are never modified either way.
     #[serde(default)]
     pub dns_mode: DnsMode,
+    /// Opt-in/out local diagnostic log file (`engine.log`). Defaults to `true`
+    /// so troubleshooting data is available immediately; users can disable it
+    /// from the UI or config file at any time.
+    #[serde(default = "default_true")]
+    pub diagnostics_log: bool,
     /// Ordered rules. Evaluation order is document order: the first enabled
     /// rule that matches a process wins (see `RuleMatcher`).
     #[serde(default)]
@@ -32,6 +37,7 @@ impl AppConfig {
         Self {
             version: Self::SCHEMA_VERSION,
             dns_mode: DnsMode::default(),
+            diagnostics_log: true,
             rules,
         }
     }
@@ -50,6 +56,7 @@ impl Default for AppConfig {
         Self {
             version: Self::SCHEMA_VERSION,
             dns_mode: DnsMode::default(),
+            diagnostics_log: true,
             rules: Vec::new(),
         }
     }
@@ -731,6 +738,20 @@ mode = { type = "dpi_bypass", config = { tlsrec = true, badack = true, wsize = 1
         let serialized = cfg.to_toml_string().expect("serialize");
         let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse");
         assert_eq!(cfg, reparsed);
+    }
+
+    #[test]
+    fn diagnostics_log_defaults_on_and_roundtrips() {
+        let minimal = AppConfig::from_toml_str("version = 1\n").expect("minimal config");
+        assert!(minimal.diagnostics_log);
+
+        let disabled_toml = "version = 1\ndiagnostics_log = false\n";
+        let cfg = AppConfig::from_toml_str(disabled_toml).expect("disabled config");
+        assert!(!cfg.diagnostics_log);
+        let serialized = cfg.to_toml_string().expect("serialize");
+        let reparsed = AppConfig::from_toml_str(&serialized).expect("reparse");
+        assert_eq!(cfg, reparsed);
+        assert!(!reparsed.diagnostics_log);
     }
 
     #[test]

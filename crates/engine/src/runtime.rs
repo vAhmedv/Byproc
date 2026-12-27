@@ -8,7 +8,7 @@
 
 use crate::autotune::{AutoHealState, AutoTuneEvent, NetworkWatcher, ProfileCache};
 use crate::capture::{CaptureLayer, MockPacketCapture, PacketCapture};
-use crate::diag::DiagLog;
+use crate::diag::{DiagLog, FileLogMode};
 use crate::dns::{self, DnsResolver, DnsStatus};
 use crate::flow::{CaptureOpenOpts, FlowTable};
 #[cfg(unix)]
@@ -490,7 +490,10 @@ impl EngineState {
             Some(parent) if !parent.as_os_str().is_empty() => parent.join("engine.log"),
             _ => PathBuf::from("engine.log"),
         };
-        let diag = Arc::new(DiagLog::new(Some(log_path)));
+        let diag = Arc::new(DiagLog::with_file_mode(
+            Some(log_path),
+            FileLogMode::from(config.diagnostics_log),
+        ));
         diag.info(format!(
             "engine initialized: config={} rules={} dns={} profile={}",
             config_path.display(),
@@ -1207,6 +1210,16 @@ impl EngineState {
                         *slot = config.clone();
                     }
                     self.tracker.set_rules(config);
+                    let prev_file_log = self.diag.file_enabled();
+                    if prev_file_log != config.diagnostics_log {
+                        if config.diagnostics_log {
+                            self.diag.set_file_mode(FileLogMode::Enabled);
+                            self.diag.info("diagnostic log file enabled (engine.log)");
+                        } else {
+                            self.diag.info("diagnostic log file disabled");
+                            self.diag.set_file_mode(FileLogMode::Disabled);
+                        }
+                    }
                     self.diag
                         .info(format!("rules updated ({} rules)", config.rules.len()));
                     self.reconcile_capture();
@@ -1599,5 +1612,65 @@ mod tests {
             2,
             "config rule updated in place, probe added"
         );
+    }
+
+    #[test]
+    fn set_rules_toggles_diagnostics_log_file_live() {
+        let dir = std::env::temp_dir().join(format!("byproc-rt-diag-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.toml");
+        let log_path = dir.join("engine.log");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let tracker = Arc::new(crate::tracker::MockProcessTracker::new(
+            Vec::new(),
+            Vec::new(),
+        ));
+        let capture = CaptureBackend::mock(Arc::new(Mutex::new(MockPacketCapture::default())));
+        let initial_cfg = AppConfig {
+            diagnostics_log: false,
+            ..AppConfig::default()
+        };
+        let state = Arc::new(EngineState::new(
+            cfg_path,
+            initial_cfg,
+            tracker,
+            capture,
+            tx,
+            DnsStatus::Off,
+            String::new(),
+        ));
+
+        assert!(!state.diag.file_enabled());
+        assert!(
+            !log_path.exists(),
+            "engine.log must not be created when diagnostics_log is false"
+        );
+
+        let on_cfg = AppConfig {
+            diagnostics_log: true,
+            ..AppConfig::default()
+        };
+        let resp = state.handle_request(&Request::SetRules { config: on_cfg });
+        assert!(matches!(resp, Response::Ack { .. }));
+        assert!(state.diag.file_enabled());
+        let written = fs::read_to_string(&log_path).expect("engine.log created on enable");
+        assert!(written.contains("diagnostic log file enabled"));
+
+        let off_cfg = AppConfig {
+            diagnostics_log: false,
+            ..AppConfig::default()
+        };
+        let resp = state.handle_request(&Request::SetRules { config: off_cfg });
+        assert!(matches!(resp, Response::Ack { .. }));
+        assert!(!state.diag.file_enabled());
+        let after = fs::read_to_string(&log_path).expect("engine.log still readable");
+        assert!(after.contains("diagnostic log file disabled"));
+        assert_eq!(
+            after.matches("rules updated (0 rules)").count(),
+            1,
+            "disabling diagnostics_log must stop further disk writes"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

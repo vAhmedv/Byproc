@@ -17,6 +17,7 @@ pub enum CliAction {
     Resume,
     AutoTune,
     Logs,
+    Report,
     Apps,
     Shutdown,
 }
@@ -34,6 +35,7 @@ pub fn run_cli_action(socket_path: &str, action: CliAction) -> Result<(), String
         CliAction::Resume => send_simple_ack(socket_path, Request::ToggleEngine { enabled: true }),
         CliAction::AutoTune => send_simple_ack(socket_path, Request::RunAutoTune),
         CliAction::Logs => print_logs(socket_path),
+        CliAction::Report => print_report(socket_path),
         CliAction::Apps => print_apps(socket_path),
         CliAction::Shutdown => send_simple_ack(socket_path, Request::Shutdown),
     }
@@ -242,6 +244,29 @@ fn print_logs(socket_path: &str) -> Result<(), String> {
         Response::Error { message } => Err(message),
         other => Err(format!("unexpected response: {other:?}")),
     }
+}
+
+fn print_report(socket_path: &str) -> Result<(), String> {
+    println!("=== Byproc Destek Raporu (Linux) ===");
+    print_status(socket_path)?;
+    match send_cli_request(socket_path, Request::GetRules)? {
+        Response::Rules { config } => {
+            println!(
+                "FileLog : {}",
+                if config.diagnostics_log { "on" } else { "off" }
+            );
+            println!("Rules   : {}", config.rules.len());
+            for r in config.rules {
+                let flag = if r.enabled { "on" } else { "off" };
+                let ch = if r.include_children { "+children" } else { "" };
+                println!("  {} [{}] {} ({}) {ch}", r.id, flag, r.name, r.mode.kind());
+            }
+        }
+        Response::Error { message } => return Err(message),
+        other => return Err(format!("unexpected response: {other:?}")),
+    }
+    println!("=== Engine Logs ===");
+    print_logs(socket_path)
 }
 
 fn print_apps(socket_path: &str) -> Result<(), String> {

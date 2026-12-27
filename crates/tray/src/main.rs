@@ -73,12 +73,34 @@ fn fetch_logs(client: &mut EngineClient) -> Result<LogsSnapshot, String> {
     }
 }
 
+fn fetch_metrics(
+    client: &mut EngineClient,
+) -> Result<(u64, u64, u64, HashMap<String, RuleMetrics>), String> {
+    match client.request(Request::GetMetrics)? {
+        Response::Metrics { per_rule, .. } => {
+            let mut map: HashMap<String, RuleMetrics> = HashMap::with_capacity(per_rule.len());
+            let mut modified = 0u64;
+            let mut quic = 0u64;
+            let mut failures = 0u64;
+            for m in per_rule {
+                modified += m.packets_modified;
+                quic += m.quic_dropped;
+                failures += m.send_failures;
+                map.insert(m.rule_id.clone(), m);
+            }
+            Ok((modified, quic, failures, map))
+        }
+        other => Err(format!("unexpected metrics response: {other:?}")),
+    }
+}
+
 /// One poll cycle against the engine pipe. Does NOT fetch `ListActiveProcesses`
 /// (that runs on demand when the user opens the picker) to minimize engine CPU.
 fn refresh_from_engine(
     client: &mut EngineClient,
     state: &Arc<Mutex<UiState>>,
 ) -> Result<bool, String> {
+    let started_epoch = window::lock_state(state).config_epoch;
     let (
         paused,
         capture_active,
@@ -116,22 +138,7 @@ fn refresh_from_engine(
         other => return Err(format!("unexpected rules response: {other:?}")),
     };
     let (total_modified, total_quic_dropped, total_send_failures, rule_metrics) =
-        match client.request(Request::GetMetrics)? {
-            Response::Metrics { per_rule, .. } => {
-                let mut map: HashMap<String, RuleMetrics> = HashMap::with_capacity(per_rule.len());
-                let mut modified = 0u64;
-                let mut quic = 0u64;
-                let mut failures = 0u64;
-                for m in per_rule {
-                    modified += m.packets_modified;
-                    quic += m.quic_dropped;
-                    failures += m.send_failures;
-                    map.insert(m.rule_id.clone(), m);
-                }
-                (modified, quic, failures, map)
-            }
-            other => return Err(format!("unexpected metrics response: {other:?}")),
-        };
+        fetch_metrics(client)?;
     let logs = fetch_logs(client)?;
 
     let local_files = sys_ui::probe_local_files();
@@ -178,6 +185,7 @@ fn refresh_from_engine(
         ui_version: slot.ui_version.clone(),
         engine_version,
         version: slot.version,
+        config_epoch: started_epoch,
     };
     Ok(slot.merge_poll(&fresh))
 }
@@ -265,9 +273,13 @@ fn execute_pending(
     client: &mut EngineClient,
     state: &Arc<Mutex<UiState>>,
     commands: &Receiver<TrayCommand>,
+    first: Option<TrayCommand>,
     hwnd_addr: usize,
 ) {
     let mut pending = Vec::new();
+    if let Some(cmd) = first {
+        pending.push(cmd);
+    }
     while let Ok(cmd) = commands.try_recv() {
         pending.push(cmd);
     }
@@ -352,6 +364,7 @@ fn poll_loop(
     visible_flag: Arc<AtomicBool>,
 ) {
     let mut last_notified_version = 0u64;
+    let mut woken_cmd: Option<TrayCommand> = None;
     loop {
         let local_files = sys_ui::probe_local_files();
         let driver_conflict = sys_ui::probe_driver_conflict(&local_files);
@@ -376,8 +389,10 @@ fn poll_loop(
             }
             if !client.connect_once(Duration::from_millis(200)) {
                 let wait = client.next_backoff();
-                // Wake early on UI command, else retry quietly.
-                let _ = commands.recv_timeout(wait);
+                // Preserve any command that woke us so it runs on reconnect.
+                if let Ok(cmd) = commands.recv_timeout(wait) {
+                    woken_cmd = Some(cmd);
+                }
                 continue;
             }
             info!("connected to ByprocService IPC pipe");
@@ -389,6 +404,7 @@ fn poll_loop(
             &mut client,
             &state,
             &commands,
+            woken_cmd.take(),
             hwnd_slot.load(Ordering::Relaxed),
         );
         if !client.is_connected() {
@@ -426,7 +442,9 @@ fn poll_loop(
         } else {
             Duration::from_secs(5)
         };
-        let _ = commands.recv_timeout(wait);
+        // CRITICAL: keep the command returned by `recv_timeout` instead of
+        // discarding it with `let _ =`, or commands sent while sleeping vanish.
+        woken_cmd = commands.recv_timeout(wait).ok();
     }
 }
 
